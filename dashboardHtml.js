@@ -219,13 +219,21 @@ function renderDashboardHtml(snapshot, nonce) {
         </div>` : '';
     const keyringPolicy = keyring.policy
         || (keyring.required ? 'managed' : keyring.providerAvailable ? 'optional' : 'unsupported');
-    const keyringBadge = keyring.available
-        ? `<span class="badge ok">Keyring managed</span>`
-        : keyringPolicy === 'optional'
-            ? `<span class="badge muted">Keyring optional (WSL file storage)</span>`
-            : keyringPolicy === 'managed'
-                ? `<span class="badge warn">Keyring required, not found</span>`
-                : `<span class="badge muted">Keyring unavailable</span>`;
+    const keyringDivergent = Boolean(
+        keyring.available
+        && keyring.email
+        && active.email
+        && String(keyring.email).toLowerCase() !== String(active.email).toLowerCase()
+    );
+    const keyringBadge = keyringDivergent
+        ? `<span class="badge warn">Keyring divergent: ${escapeHtml(keyring.email)}</span>`
+        : keyring.available
+            ? `<span class="badge ok">Keyring managed</span>`
+            : keyringPolicy === 'optional' || keyringPolicy === 'mirror'
+                ? `<span class="badge muted">Keyring optional (file tokens are authoritative)</span>`
+                : keyringPolicy === 'managed'
+                    ? `<span class="badge warn">Keyring required, not found</span>`
+                    : `<span class="badge muted">Keyring unavailable</span>`;
 
     return `<!DOCTYPE html>
 <html lang="en">

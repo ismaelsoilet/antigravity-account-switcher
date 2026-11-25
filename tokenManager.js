@@ -33,7 +33,7 @@ const FILE_KEY_ALIASES = {
 };
 const EMAIL_REGEX = /^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$/;
 const FILE_MODE = 0o600;
-const VERSION = '1.8.7';
+const VERSION = '1.8.8';
 const SWITCH_STATE_FILE = 'antigravity_switch_state.json';
 const SWITCH_LOCK_FILE = '.antigravity-switch.lock';
 const SWITCH_LOCK_STALE_MS = 15000;
@@ -543,8 +543,9 @@ function diffAgainstSwitchState(state) {
     return { targetEmail, refreshes, conflicts, missing };
 }
 
-function buildSwitchState(entry, verification) {
+function buildSwitchState(entry, verification, options = {}) {
     const snapshot = getStoreSnapshot();
+    const effectiveKeyring = options.keyring !== undefined ? options.keyring : entry.keyring;
     return {
         version: 1,
         targetEmail: entry.email,
@@ -555,13 +556,17 @@ function buildSwitchState(entry, verification) {
         complete: Boolean(entry.complete),
         files: snapshot.files,
         databases: snapshot.databases,
-        keyring: redactedKeyringRecord(entry.keyring),
+        keyring: redactedKeyringRecord(effectiveKeyring),
+        keyringStatus: options.keyringStatus || (effectiveKeyring ? 'written' : 'absent'),
+        keyringPolicy: options.keyringPolicy || '',
+        keyringMustConverge: Boolean(options.mustConverge),
         verification: {
             ok: Boolean(verification && verification.ok),
             files: verification ? verification.files : [],
             missingFiles: verification ? verification.missingFiles : [],
             databases: verification ? verification.dbs : [],
-            keyring: verification ? verification.keyring : null
+            keyring: verification ? verification.keyring : null,
+            keyringExpected: Boolean(verification && verification.keyringExpected)
         }
     };
 }
@@ -847,6 +852,8 @@ function detectSessions(options = {}) {
             });
         }
     }
+    const primaryEntries = identityEntries.filter(entry => entry.category !== 'keyring');
+    const keyringEntries = identityEntries.filter(entry => entry.category === 'keyring');
 
     const state = readSwitchState();
     const primary = selectPrimaryStore(
@@ -855,10 +862,10 @@ function detectSessions(options = {}) {
         options.preferredStore || 'standaloneToken'
     );
 
-    const emails = uniqueStrings(identityEntries.map(entry => entry.email));
+    const emails = uniqueStrings(primaryEntries.map(entry => entry.email));
     const conflicts = [];
     if (emails.length > 1) {
-        conflicts.push({ type: 'multiple-emails', emails, stores: identityEntries });
+        conflicts.push({ type: 'multiple-emails', emails, stores: primaryEntries });
     }
     for (const store of stores) {
         if (store.identityConflict) {
@@ -875,7 +882,22 @@ function detectSessions(options = {}) {
             type: 'target-mismatch',
             targetEmail: state.targetEmail,
             emails,
-            stores: identityEntries.filter(entry => entry.email !== state.targetEmail)
+            stores: primaryEntries.filter(entry => entry.email !== state.targetEmail)
+        });
+    }
+    const expectedKeyringEmail = state.targetEmail || (primary ? primary.email : '');
+    const keyringEntry = keyringEntries[0] || null;
+    if (
+        keyringEntry
+        && expectedKeyringEmail
+        && canonicalEmail(keyringEntry.email) !== canonicalEmail(expectedKeyringEmail)
+    ) {
+        conflicts.push({
+            type: 'keyring-mismatch',
+            targetEmail: expectedKeyringEmail,
+            email: keyringEntry.email,
+            emails: uniqueStrings([expectedKeyringEmail, keyringEntry.email]),
+            stores: keyringEntries
         });
     }
 
@@ -1658,9 +1680,23 @@ function verifyRestore(entry, options = {}) {
     const keyringExpected = options.keyringExpected !== undefined
         ? Boolean(options.keyringExpected)
         : Boolean(options.keyring);
-    const keyring = keyringExpected
-        ? verifyKeyringRecord(options.keyring || entry.keyring)
-        : {
+    const keyringExpectAbsent = Boolean(options.keyringExpectAbsent);
+    let keyring;
+    if (keyringExpected) {
+        keyring = verifyKeyringRecord(options.keyring || entry.keyring);
+    } else if (keyringExpectAbsent) {
+        const current = getKeyringCredential({ refresh: true });
+        keyring = {
+            ok: !current,
+            matches: !current,
+            present: Boolean(current),
+            absent: !current,
+            expected: false,
+            email: current ? current.email : '',
+            target: KEYRING_TARGET
+        };
+    } else {
+        keyring = {
             ok: true,
             matches: true,
             present: false,
@@ -1668,9 +1704,12 @@ function verifyRestore(entry, options = {}) {
             email: '',
             target: KEYRING_TARGET
         };
+    }
     const filesOk = files.every(file => !file.email || file.matches) && missingFiles.length === 0;
     const dbsOk = dbs.every(database => database.matches);
-    const keyringOk = !keyringExpected || keyring.matches;
+    const keyringOk = keyringExpected
+        ? keyring.matches
+        : (keyringExpectAbsent ? !keyring.present : true);
     return {
         ok: filesOk && dbsOk && keyringOk,
         files,
@@ -1678,6 +1717,7 @@ function verifyRestore(entry, options = {}) {
         dbs,
         keyring,
         keyringExpected,
+        keyringExpectAbsent,
         expectedDbPaths: [...claimedDbPaths]
     };
 }
@@ -1839,21 +1879,29 @@ function snapshotActiveAccount(customLabel, manualEmail) {
             throw new Error('No OAuth token files were found for the active session.');
         }
         patchTokenEmail(fileTokens, email);
-        const keyringPolicy = getKeyringPolicy();
+        const keyringProvider = getKeyringProvider();
+        const currentKeyring = keyringProvider && keyringProvider.available
+            ? getKeyringCredential({ refresh: true })
+            : null;
+        const keyringPolicy = getKeyringPolicy({
+            credentialPresent: Boolean(currentKeyring)
+        });
         let keyring = null;
-        if (keyringPolicy.providerAvailable) {
-            keyring = getKeyringCredential({ refresh: true, email });
-            if (keyring && canonicalEmail(keyring.email) !== canonicalEmail(email)) {
-                throw new Error(
-                    `The Windows keyring belongs to ${keyring.email}, not ${email}. `
-                    + 'Sign in again or resolve the keyring conflict before saving a profile.'
-                );
-            }
-            if (!keyring && keyringPolicy.required) {
-                lastLoadWarnings.push(
-                    'Profile saved without the required Windows keyring; capture one before switching Windows surfaces.'
-                );
-            }
+        if (currentKeyring && canonicalEmail(currentKeyring.email) === canonicalEmail(email)) {
+            keyring = currentKeyring;
+        } else if (currentKeyring && keyringPolicy.required) {
+            throw new Error(
+                `The Windows keyring belongs to ${currentKeyring.email}, not ${email}. `
+                + 'Sign in again or resolve the keyring conflict before saving a profile.'
+            );
+        } else if (currentKeyring) {
+            lastLoadWarnings.push(
+                `The Windows keyring belongs to ${currentKeyring.email}; the profile was saved without it and the keyring was left untouched.`
+            );
+        } else if (keyringPolicy.required) {
+            lastLoadWarnings.push(
+                'Profile saved without the required Windows keyring; capture one before switching Windows surfaces.'
+            );
         }
         const completeness = assessProfileCompleteness(
             {
@@ -1966,21 +2014,29 @@ function buildLoginProfile(candidate, label) {
         dbTokensByPath[store.path] = tokens;
     }
     const dbTokens = mergeDbTokensByPath(dbTokensByPath);
-    const keyringPolicy = getKeyringPolicy();
+    const keyringProvider = getKeyringProvider();
+    const currentKeyring = keyringProvider && keyringProvider.available
+        ? getKeyringCredential({ refresh: true })
+        : null;
+    const keyringPolicy = getKeyringPolicy({
+        credentialPresent: Boolean(currentKeyring)
+    });
     let keyring = null;
-    if (keyringPolicy.providerAvailable) {
-        keyring = getKeyringCredential({ refresh: true, email });
-        if (keyring && canonicalEmail(keyring.email) !== canonicalEmail(email)) {
-            throw new Error(
-                `The Windows keyring belongs to ${keyring.email}, not ${email}. `
-                + 'Sign in again before adopting this login.'
-            );
-        }
-        if (!keyring && keyringPolicy.required) {
-            lastLoadWarnings.push(
-                'The fresh login has no required Windows keyring; Windows surfaces may need one live sign-in.'
-            );
-        }
+    if (currentKeyring && canonicalEmail(currentKeyring.email) === canonicalEmail(email)) {
+        keyring = currentKeyring;
+    } else if (currentKeyring && keyringPolicy.required) {
+        throw new Error(
+            `The Windows keyring belongs to ${currentKeyring.email}, not ${email}. `
+            + 'Sign in again before adopting this login.'
+        );
+    } else if (currentKeyring) {
+        lastLoadWarnings.push(
+            `The Windows keyring belongs to ${currentKeyring.email}; the login profile was saved without it.`
+        );
+    } else if (keyringPolicy.required) {
+        lastLoadWarnings.push(
+            'The fresh login has no required Windows keyring; Windows surfaces may need one live sign-in.'
+        );
     }
     const completeness = assessProfileCompleteness(
         {
@@ -2067,10 +2123,11 @@ function refreshProfileMetadata(entry, verification) {
         if (Object.keys(tokens).length > 0) dbTokensByPath[store.path] = tokens;
     }
     const dbTokens = mergeDbTokensByPath(dbTokensByPath);
-    const keyringPolicy = getKeyringPolicy();
-    const keyring = keyringPolicy.providerAvailable
-        ? getKeyringCredential({ refresh: true, email })
-        : null;
+    const currentKeyring = getKeyringCredential({ refresh: true });
+    const keyringPolicy = getKeyringPolicy({
+        credentialPresent: Boolean(currentKeyring)
+    });
+    const keyring = currentKeyring;
     if (keyring && canonicalEmail(keyring.email) !== wanted) {
         lastLoadWarnings.push(`The Windows keyring belongs to ${keyring.email}; the profile was not refreshed with it.`);
     }
@@ -2128,8 +2185,11 @@ function restoreProfile(profile) {
     }
 
     const keyringProvider = getKeyringProvider();
-    const keyringPolicy = getKeyringPolicy();
-    const keyringPlan = planKeyringRestore(entry, keyringPolicy);
+    const currentKeyring = keyringProvider && keyringProvider.available
+        ? getKeyringCredential({ refresh: true })
+        : null;
+    const keyringPolicy = getKeyringPolicy({ credentialPresent: Boolean(currentKeyring) });
+    const keyringPlan = planKeyringRestore(entry, keyringPolicy, currentKeyring);
     let keyring = null;
     let keyringStatus = keyringPlan.action;
     if (keyringPlan.action === 'write') {
@@ -2139,7 +2199,35 @@ function restoreProfile(profile) {
             lastLoadWarnings.push(
                 `Profile ${entry.email} carries an invalid keyring; it was not written.`
             );
+            if (keyringPolicy.required) {
+                throw new Error(`Profile ${entry.email} carries an invalid Windows keyring.`);
+            }
+            if (
+                currentKeyring
+                && canonicalEmail(currentKeyring.email) !== canonicalEmail(entry.email)
+            ) {
+                keyringStatus = 'delete';
+                lastLoadWarnings.push(
+                    `The foreign Windows keyring (${currentKeyring.email}) will be removed instead.`
+                );
+            }
         }
+    } else if (keyringPlan.action === 'derive') {
+        keyring = normalizeKeyringRecord(keyringPlan.record, entry.email);
+        if (!keyring) {
+            keyringStatus = 'invalid';
+            lastLoadWarnings.push(
+                `Could not derive a valid keyring for ${entry.email}; the Windows credential was left untouched.`
+            );
+        } else {
+            lastLoadWarnings.push(
+                `Derived the Windows keyring for ${entry.email} from its profile token.`
+            );
+        }
+    } else if (keyringPlan.action === 'delete') {
+        lastLoadWarnings.push(
+            `The Windows keyring belonged to ${keyringPlan.currentEmail || 'another account'}; it will be removed so it cannot override ${entry.email}.`
+        );
     } else if (keyringPlan.action === 'missing') {
         lastLoadWarnings.push(
             `Profile ${entry.email} has no captured keyring; Windows surfaces may need one live sign-in.`
@@ -2156,10 +2244,15 @@ function restoreProfile(profile) {
         captured = captureCurrentState({ includeKeyring: true });
         const fileResult = writeTokensToFiles(entry.file_tokens, entry.email);
         const dbResult = writeProfileDbTokens(entry, entry.email);
-        if (keyring) keyringProvider.write(keyring);
+        if (keyring) {
+            keyringProvider.write(keyring);
+        } else if (keyringStatus === 'delete') {
+            keyringProvider.delete(KEYRING_TARGET);
+        }
         const verification = verifyRestore(entry, {
             keyring,
-            keyringExpected: Boolean(keyring)
+            keyringExpected: Boolean(keyring),
+            keyringExpectAbsent: keyringStatus === 'delete'
         });
 
         if (!verification.ok) {
@@ -2171,12 +2264,20 @@ function restoreProfile(profile) {
                 ...verification.missingFiles.map(file => `${file.path}=missing`),
                 ...(verification.keyringExpected && verification.keyring && !verification.keyring.matches
                     ? [`keyring=${verification.keyring.email || 'missing'} expected ${entry.email}`]
+                    : []),
+                ...(verification.keyringExpectAbsent && verification.keyring && verification.keyring.present
+                    ? [`keyring=${verification.keyring.email || 'present'} expected absent`]
                     : [])
             ];
             throw new Error(`Switch verification failed after writing. ${diverged.join(' | ') || 'stores did not converge'}`);
         }
 
-        writeSwitchState(buildSwitchState(entry, verification));
+        writeSwitchState(buildSwitchState(entry, verification, {
+            keyring,
+            keyringStatus,
+            keyringPolicy: keyringPolicy.policy,
+            mustConverge: keyringPolicy.mustConverge
+        }));
         const refreshedProfile = refreshProfileMetadata(entry, verification);
         const completeness = assessProfileCompleteness(
             { ...entry, keyring },
@@ -2190,6 +2291,7 @@ function restoreProfile(profile) {
             keyringStatus,
             keyringPolicy: keyringPolicy.policy,
             keyringRequired: Boolean(keyringPolicy.required),
+            keyringMustConverge: Boolean(keyringPolicy.mustConverge),
             verification,
             completeness,
             complete: Boolean(entry.complete) || completeness.complete,
@@ -2386,8 +2488,15 @@ function listLinuxSurfaces(options = {}) {
         try {
             startedAtMs = parseProcStartTime(procRoot, pid, bootTimeMs, clockTicksPerSecond);
         } catch {}
+        let ppid = 0;
+        try {
+            const status = fs.readFileSync(path.join(procRoot, pid, 'status'), 'utf-8');
+            const match = status.match(/^PPid:\s*(\d+)/m);
+            if (match) ppid = Number(match[1]);
+        } catch {}
         surfaces.push({
             pid: Number(pid),
+            ppid,
             kind: surface.kind,
             label: surface.label,
             command,
@@ -2494,10 +2603,15 @@ function evaluateSurfaces(surfaces, appliedAt) {
             || (surface.startedAt ? Date.parse(surface.startedAt) : 0)
         ) || 0;
         counts.set(surface.kind, (counts.get(surface.kind) || 0) + 1);
+        const orphan = Boolean(
+            surface.kind === 'agent-hub'
+            && Number(surface.ppid) === 1
+        );
         return {
             ...surface,
             startedAtMs,
             startedAt: startedAtMs ? new Date(startedAtMs).toISOString() : (surface.startedAt || ''),
+            orphan,
             stale: Boolean(appliedAtMs && startedAtMs && startedAtMs < appliedAtMs)
         };
     });
@@ -2505,10 +2619,13 @@ function evaluateSurfaces(surfaces, appliedAt) {
     const duplicates = [...counts.entries()]
         .filter(([kind, count]) => count > 1 && mainSurfaceKinds.has(kind))
         .map(([kind, count]) => ({ kind, count }));
+    const orphanHubs = enriched.filter(surface => surface.orphan);
     return {
         appliedAt: appliedAt || '',
         surfaces: enriched,
         stale: enriched.filter(surface => surface.stale),
+        restartRequired: enriched.filter(surface => surface.stale && !surface.orphan),
+        orphanHubs,
         duplicates
     };
 }
@@ -2590,21 +2707,40 @@ try {
         [Runtime.InteropServices.Marshal]::Copy($cred.CredentialBlob, $bytes, 0, $bytes.Length)
     }
     $utf8 = [Text.Encoding]::UTF8.GetString($bytes)
-    $unicode = [Text.Encoding]::Unicode.GetString($bytes)
-    $combined = $utf8 + "\n" + $unicode
-    $emails = [regex]::Matches($combined, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') |
-        ForEach-Object { $_.Value } | Sort-Object -Unique
+    $raw = $utf8
+    $decoded = $null
+    try { $decoded = $utf8 | ConvertFrom-Json } catch { }
+    if (-not $decoded) {
+        $unicode = [Text.Encoding]::Unicode.GetString($bytes)
+        try {
+            $decoded = $unicode | ConvertFrom-Json
+            $raw = $unicode
+        } catch { }
+    }
+    $email = ''
+    if ($decoded) {
+        if ($decoded.id_token_email) { $email = [string]$decoded.id_token_email }
+        elseif ($decoded.email) { $email = [string]$decoded.email }
+        elseif ($decoded.token -and $decoded.token.email) { $email = [string]$decoded.token.email }
+    }
+    if ($email) {
+        $emails = @($email)
+    } else {
+        $emails = [regex]::Matches($raw, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+    }
     [pscustomobject]@{
         Found = $true
         TargetName = $cred.TargetName
         UserName = $cred.UserName
         BlobLength = $cred.CredentialBlobSize
         Persist = $cred.Persist
-        Raw = $utf8
+        Raw = $raw
+        Email = $email
         Emails = @($emails)
-        HasRefresh = ($combined -match 'refresh')
-        HasAccess = ($combined -match 'access')
-        HasIdToken = ($combined -match 'id_token')
+        HasRefresh = ($raw -match 'refresh_token')
+        HasAccess = ($raw -match 'access_token')
+        HasIdToken = ($raw -match 'id_token')
     } | ConvertTo-Json -Depth 4 -Compress
 }
 finally {
@@ -2616,14 +2752,18 @@ function parseKeyringReport(payload) {
     const found = Boolean(payload && payload.Found);
     const rawEmails = payload && payload.Emails;
     const emails = Array.isArray(rawEmails) ? rawEmails : (rawEmails ? [rawEmails] : []);
-    const email = emails.find(value => typeof value === 'string' && value.includes('@')) || '';
+    const email = normalizeEmail(
+        (payload && payload.Email)
+        || emails.find(value => typeof value === 'string' && value.includes('@'))
+        || ''
+    );
     return {
         available: found,
         provider: 'windows-credential-manager',
         target: KEYRING_TARGET,
         username: payload && payload.UserName ? String(payload.UserName) : 'antigravity',
         email,
-        emails,
+        emails: email ? [email] : emails,
         hasRefreshToken: Boolean(payload && payload.HasRefresh),
         hasAccessToken: Boolean(payload && payload.HasAccess),
         hasIdToken: Boolean(payload && payload.HasIdToken),
@@ -2641,9 +2781,9 @@ function parseKeyringCredential(payload) {
     const rawEmails = payload.Emails;
     const emails = Array.isArray(rawEmails) ? rawEmails : (rawEmails ? [rawEmails] : []);
     const email = normalizeEmail(
-        emails.find(value => typeof value === 'string' && value.includes('@'))
-        || extractEmailFromToken(parsed)
+        extractEmailFromToken(parsed)
         || payload.Email
+        || emails.find(value => typeof value === 'string' && value.includes('@'))
         || ''
     );
     if (!email) return null;
@@ -2866,68 +3006,181 @@ function setKeyringPolicyForTests(policy) {
     keyringCache = { at: 0, value: null };
 }
 
-function getKeyringPolicy() {
+function getKeyringPolicy(options = {}) {
     if (keyringPolicyOverride) return { ...keyringPolicyOverride };
     const provider = getKeyringProvider();
     const providerAvailable = Boolean(provider && provider.available);
     const wsl = isWslEnvironment();
+    const credentialPresent = options.credentialPresent === undefined
+        ? null
+        : Boolean(options.credentialPresent);
     if (!providerAvailable) {
         return {
             providerAvailable: false,
+            credentialPresent: false,
             policy: 'unsupported',
             required: false,
+            mustConverge: false,
             reason: 'unsupported-platform',
             wsl
         };
     }
     if (wsl) {
+        if (credentialPresent) {
+            return {
+                providerAvailable: true,
+                credentialPresent: true,
+                policy: 'mirror',
+                required: false,
+                mustConverge: true,
+                reason: 'windows-credential-present',
+                wsl: true
+            };
+        }
         return {
             providerAvailable: true,
+            credentialPresent: Boolean(credentialPresent),
             policy: 'optional',
             required: false,
+            mustConverge: false,
             reason: 'wsl-file-storage',
             wsl: true
         };
     }
     return {
         providerAvailable: true,
+        credentialPresent: Boolean(credentialPresent),
         policy: 'managed',
         required: true,
+        mustConverge: true,
         reason: 'windows-credential-manager',
         wsl: false
     };
 }
 
-function planKeyringRestore(entry, policy = getKeyringPolicy()) {
-    if (!entry || !entry.keyring) {
-        return {
-            action: policy.required ? 'missing' : 'skip',
-            required: Boolean(policy.required),
-            reason: policy.required ? 'keyring-required-missing' : 'keyring-optional'
-        };
+function deriveKeyringRecord(entry, fallbackEmail) {
+    if (!entry || typeof entry !== 'object') return null;
+    const fileTokens = normalizeFileTokens(entry.file_tokens || entry);
+    let source = null;
+    for (const category of FILE_CATEGORIES) {
+        if (fileTokens[category] && hasTokenStrings(fileTokens[category])) {
+            source = fileTokens[category];
+            break;
+        }
     }
+    if (!source) return null;
+
+    const payload = getTokenPayload(source) || {};
+    const email = normalizeEmail(
+        entry.email
+        || fallbackEmail
+        || extractEmailFromToken(source)
+        || ''
+    );
+    if (!email) return null;
+
+    const refreshToken = nonEmptyString(payload.refresh_token) ? payload.refresh_token : '';
+    const accessToken = nonEmptyString(payload.access_token) ? payload.access_token : '';
+    const expiry = payload.expiry || payload.expires_at || payload.expiresAt || '';
+    if (!refreshToken || !accessToken || !expiry) return null;
+
+    const raw = JSON.stringify({
+        token: {
+            access_token: accessToken,
+            token_type: payload.token_type || 'Bearer',
+            refresh_token: refreshToken,
+            expiry,
+            expires_in: Number(payload.expires_in) || 3600
+        },
+        auth_method: source.auth_method || 'consumer',
+        id_token_email: email
+    });
+
+    return normalizeKeyringRecord({
+        provider: 'windows-credential-manager',
+        target: KEYRING_TARGET,
+        username: 'antigravity',
+        email,
+        raw,
+        refreshFingerprint: tokenFingerprint(JSON.parse(raw)),
+        persist: 2
+    }, email);
+}
+
+function planKeyringRestore(entry, policy = getKeyringPolicy(), currentKeyring = undefined) {
+    const email = entry && entry.email ? entry.email : '';
     if (!policy.providerAvailable) {
         return {
             action: 'unavailable',
             required: Boolean(policy.required),
+            mustConverge: Boolean(policy.mustConverge),
             reason: 'provider-unavailable'
         };
     }
+
+    const current = currentKeyring === undefined
+        ? getKeyringCredential({ refresh: true })
+        : currentKeyring;
+    const foreign = Boolean(
+        current
+        && email
+        && canonicalEmail(current.email) !== canonicalEmail(email)
+    );
+
+    if (entry && entry.keyring) {
+        return {
+            action: 'write',
+            required: Boolean(policy.required),
+            mustConverge: Boolean(policy.mustConverge),
+            reason: 'profile-keyring'
+        };
+    }
+    if (foreign) {
+        const derived = deriveKeyringRecord(entry, email);
+        if (derived) {
+            return {
+                action: 'derive',
+                required: Boolean(policy.required),
+                mustConverge: true,
+                reason: 'derived-from-profile-token',
+                record: derived,
+                currentEmail: current.email || ''
+            };
+        }
+        return {
+            action: 'delete',
+            required: Boolean(policy.required),
+            mustConverge: true,
+            reason: 'foreign-keyring-without-token',
+            currentEmail: current.email || ''
+        };
+    }
+    if (policy.required) {
+        return {
+            action: 'missing',
+            required: true,
+            mustConverge: true,
+            reason: 'keyring-required-missing'
+        };
+    }
     return {
-        action: 'write',
-        required: Boolean(policy.required),
-        reason: 'profile-keyring'
+        action: 'skip',
+        required: false,
+        mustConverge: Boolean(policy.mustConverge),
+        reason: 'keyring-optional'
     };
 }
 
 function getKeyringStatus(options = {}) {
-    const policy = getKeyringPolicy();
-    const record = policy.providerAvailable
+    const provider = getKeyringProvider();
+    const record = provider && provider.available
         ? getKeyringCredential({ refresh: Boolean(options.refresh) })
         : null;
+    const policy = getKeyringPolicy({ credentialPresent: Boolean(record) });
     return {
         ...policy,
-        credentialPresent: Boolean(record)
+        credentialPresent: Boolean(record),
+        email: record ? record.email : ''
     };
 }
 
@@ -3021,14 +3274,15 @@ let keyringCache = { at: 0, value: null };
 
 function getKeyringReport(options = {}) {
     const provider = getKeyringProvider();
-    const policy = getKeyringPolicy();
     if (!provider || !provider.available) {
+        const policy = getKeyringPolicy({ credentialPresent: false });
         return {
             available: false,
             providerAvailable: false,
             credentialPresent: false,
             policy: policy.policy,
             required: Boolean(policy.required),
+            mustConverge: Boolean(policy.mustConverge),
             provider: provider && provider.id ? provider.id : 'none',
             target: KEYRING_TARGET,
             managed: false,
@@ -3039,21 +3293,26 @@ function getKeyringReport(options = {}) {
         return clone(keyringCache.value);
     }
     const record = getKeyringCredential({ refresh: true, target: options.target || KEYRING_TARGET });
+    const policy = getKeyringPolicy({ credentialPresent: Boolean(record) });
     const report = record
         ? {
             ...redactedKeyringRecord(record),
             available: true,
             providerAvailable: true,
             credentialPresent: true,
+            email: record.email,
             policy: policy.policy,
-            required: Boolean(policy.required)
+            required: Boolean(policy.required),
+            mustConverge: Boolean(policy.mustConverge)
         }
         : {
             available: false,
             providerAvailable: true,
             credentialPresent: false,
+            email: '',
             policy: policy.policy,
             required: Boolean(policy.required),
+            mustConverge: Boolean(policy.mustConverge),
             provider: provider.id || 'windows-credential-manager',
             target: options.target || KEYRING_TARGET,
             managed: true,
@@ -3506,7 +3765,8 @@ function getDoctorReport(options = {}) {
         warnings.push({
             code: 'keyring-mismatch',
             severity: 'error',
-            message: `Windows Credential Manager ${keyring.target} is ${keyring.email}, but the active account is ${session.email}; reapply the target profile or sign in again.`
+            blocking: true,
+            message: `Windows Credential Manager ${keyring.target} is ${keyring.email}, but the active account is ${session.email}; apply the target profile to reconcile the keyring.`
         });
     }
 
@@ -3519,6 +3779,7 @@ function getDoctorReport(options = {}) {
             warnings.push({
                 code: 'keyring-profile-missing',
                 severity: 'warning',
+                blocking: false,
                 message: `Profiles without a required keyring: ${missingKeyring.join(', ')}. Sign in to each account and run agy-switch save before switching Windows surfaces.`
             });
         }
@@ -3528,6 +3789,7 @@ function getDoctorReport(options = {}) {
         warnings.push({
             code: 'quota-rate-limit',
             severity: 'warning',
+            blocking: false,
             message: 'A recent 429 / RESOURCE_EXHAUSTED / quota signal was found in the local logs. This is informational; the switcher will not change accounts automatically.'
         });
     }
@@ -3538,6 +3800,7 @@ function getDoctorReport(options = {}) {
         warnings.push({
             code: 'quota-exhausted',
             severity: 'warning',
+            blocking: false,
             message: `Local quota data marks these models as exhausted: ${exhaustedModels.join(', ')}.`
         });
     }
@@ -3547,12 +3810,14 @@ function getDoctorReport(options = {}) {
             warnings.push({
                 code: 'store-conflict',
                 severity: 'error',
+                blocking: true,
                 message: `Multiple identities: ${conflict.emails.join(', ')}`
             });
         } else if (conflict.type === 'database-identity-mismatch') {
             warnings.push({
                 code: 'store-conflict',
                 severity: 'error',
+                blocking: true,
                 message: `Database identity mismatch: ${conflict.emails.join(' vs ')} (${conflict.path})`
             });
         } else if (conflict.type === 'target-mismatch') {
@@ -3562,23 +3827,44 @@ function getDoctorReport(options = {}) {
             warnings.push({
                 code: 'store-conflict',
                 severity: 'error',
+                blocking: true,
                 message: `Expected ${conflict.targetEmail}; divergent: ${divergent}`
             });
         }
     }
 
-    for (const surface of surfaceReport.stale) {
+    const restartRequired = surfaceReport.restartRequired
+        || surfaceReport.stale.filter(surface => !surface.orphan);
+    if (restartRequired.length > 0) {
+        const detail = restartRequired
+            .map(surface => `${surface.label} (PID ${surface.pid || '?'})`)
+            .join(', ');
         warnings.push({
             code: 'stale-surface',
-            severity: session.conflicts.length > 0 ? 'error' : 'warning',
-            message: `${surface.label} (PID ${surface.pid || '?'}) started before the last switch (${surface.startedAt || 'unknown'}); restart it to reload the token.`,
-            surface
+            severity: 'warning',
+            blocking: false,
+            message: `${restartRequired.length} surface(s) started before the last switch; restart them to reload the token: ${detail}.`,
+            surfaces: restartRequired
+        });
+    }
+    const orphanHubs = surfaceReport.orphanHubs || [];
+    if (orphanHubs.length > 0) {
+        const detail = orphanHubs
+            .map(surface => `PID ${surface.pid || '?'}`)
+            .join(', ');
+        warnings.push({
+            code: 'orphan-hub',
+            severity: 'warning',
+            blocking: false,
+            message: `${orphanHubs.length} orphan agent hub(s) are still listening (${detail}); close them to free resources.`,
+            surfaces: orphanHubs
         });
     }
     for (const duplicate of surfaceReport.duplicates) {
         warnings.push({
             code: 'duplicate-surface',
             severity: 'warning',
+            blocking: false,
             message: `${duplicate.count} ${duplicate.kind} processes are running; close the duplicates.`,
             duplicate
         });
@@ -3587,16 +3873,18 @@ function getDoctorReport(options = {}) {
         warnings.push({
             code: 'permissions',
             severity: 'warning',
+            blocking: false,
             message: `${permission.path} has mode ${permission.mode}; expected 600.`,
             permission
         });
     }
     for (const warning of lastLoadWarnings) {
-        warnings.push({ code: 'vault', severity: 'warning', message: warning });
+        warnings.push({ code: 'vault', severity: 'warning', blocking: false, message: warning });
     }
 
     return {
-        ok: warnings.filter(warning => warning.severity === 'error').length === 0,
+        ok: warnings.filter(warning => warning.blocking).length === 0,
+        healthy: warnings.length === 0,
         activeSession: {
             email: session.email,
             targetEmail: session.targetEmail,
@@ -3607,6 +3895,8 @@ function getDoctorReport(options = {}) {
             targetEmail: state.targetEmail || ''
         },
         surfaces: surfaceReport,
+        restartRequired,
+        orphanHubs,
         permissions,
         keyring,
         quota,
@@ -3634,7 +3924,7 @@ function getDiagnostics() {
         switchState: state,
         storeDiff: diffAgainstSwitchState(state),
         keyring,
-        keyringPolicy: getKeyringPolicy(),
+        keyringPolicy: getKeyringStatus(),
         quota: getQuotaReport(),
         doctor: getDoctorReport(),
         savedProfiles: Object.keys(profiles),
@@ -3723,6 +4013,7 @@ module.exports = {
     getKeyringPolicy,
     getKeyringStatus,
     planKeyringRestore,
+    deriveKeyringRecord,
     setKeyringProviderForTests,
     setKeyringPolicyForTests,
     assessProfileCompleteness,

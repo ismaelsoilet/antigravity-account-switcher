@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.7)
+Antigravity Account Switcher - CLI Core Engine (v1.8.8)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -26,7 +26,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-VERSION = "1.8.7"
+VERSION = "1.8.8"
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
 FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds")
 FILE_KEY_ALIASES = {
@@ -621,17 +621,20 @@ def detect_sessions(preferred_store="standaloneToken", include_keyring=False):
                 "email": email,
             })
 
+    primary_entries = [entry for entry in identity_entries if entry["category"] != "keyring"]
+    keyring_entries = [entry for entry in identity_entries if entry["category"] == "keyring"]
+
     state = read_switch_state()
     target_email = state.get("targetEmail", "") if isinstance(state, dict) else ""
     primary = _select_primary_store(usable, target_email, preferred_store)
 
-    emails = sorted({entry["email"] for entry in identity_entries})
+    emails = sorted({entry["email"] for entry in primary_entries})
     conflicts = []
     if len(emails) > 1:
         conflicts.append({
             "type": "multiple-emails",
             "emails": emails,
-            "stores": identity_entries,
+            "stores": primary_entries,
         })
     for store in stores:
         if store.get("identityConflict"):
@@ -647,9 +650,23 @@ def detect_sessions(preferred_store="standaloneToken", include_keyring=False):
             "targetEmail": target_email,
             "emails": emails,
             "stores": [
-                entry for entry in identity_entries
+                entry for entry in primary_entries
                 if canonical_email(entry["email"]) != canonical_email(target_email)
             ],
+        })
+    expected_keyring_email = target_email or (primary["email"] if primary else "")
+    keyring_entry = keyring_entries[0] if keyring_entries else None
+    if (
+        keyring_entry
+        and expected_keyring_email
+        and canonical_email(keyring_entry["email"]) != canonical_email(expected_keyring_email)
+    ):
+        conflicts.append({
+            "type": "keyring-mismatch",
+            "targetEmail": expected_keyring_email,
+            "email": keyring_entry["email"],
+            "emails": sorted({expected_keyring_email, keyring_entry["email"]}),
+            "stores": keyring_entries,
         })
 
     return {
@@ -1113,8 +1130,10 @@ def diff_against_switch_state(state):
     }
 
 
-def build_switch_state(entry, verification):
+def build_switch_state(entry, verification, options=None):
+    options = options or {}
     snapshot = get_store_snapshot()
+    effective_keyring = options.get("keyring", entry.get("keyring"))
     return {
         "version": 1,
         "targetEmail": entry["email"],
@@ -1125,13 +1144,17 @@ def build_switch_state(entry, verification):
         "complete": bool(entry.get("complete")),
         "files": snapshot["files"],
         "databases": snapshot["databases"],
-        "keyring": redacted_keyring_record(entry.get("keyring")),
+        "keyring": redacted_keyring_record(effective_keyring),
+        "keyringStatus": options.get("keyringStatus") or ("written" if effective_keyring else "absent"),
+        "keyringPolicy": options.get("keyringPolicy", ""),
+        "keyringMustConverge": bool(options.get("mustConverge")),
         "verification": {
             "ok": bool(verification.get("ok")),
             "files": verification.get("files", []),
             "missingFiles": verification.get("missingFiles", []),
             "databases": verification.get("dbs", []),
             "keyring": verification.get("keyring"),
+            "keyringExpected": bool(verification.get("keyringExpected")),
         },
     }
 
@@ -1497,14 +1520,34 @@ def verify_restore(entry, options=None):
     keyring_expected = options.get("keyringExpected")
     if keyring_expected is None:
         keyring_expected = bool(options.get("keyring"))
-    keyring = (
-        verify_keyring_record(options.get("keyring") or entry.get("keyring"))
-        if keyring_expected
-        else {"ok": True, "matches": True, "present": False, "expected": False, "email": "", "target": KEYRING_TARGET}
-    )
+    keyring_expect_absent = bool(options.get("keyringExpectAbsent"))
+    if keyring_expected:
+        keyring = verify_keyring_record(options.get("keyring") or entry.get("keyring"))
+    elif keyring_expect_absent:
+        current = get_keyring_credential({"refresh": True})
+        keyring = {
+            "ok": not current,
+            "matches": not current,
+            "present": bool(current),
+            "absent": not current,
+            "expected": False,
+            "email": current.get("email", "") if current else "",
+            "target": KEYRING_TARGET,
+        }
+    else:
+        keyring = {
+            "ok": True,
+            "matches": True,
+            "present": False,
+            "expected": False,
+            "email": "",
+            "target": KEYRING_TARGET,
+        }
     files_ok = all((not file["email"]) or file["matches"] for file in files) and not missing_files
     dbs_ok = all(database["matches"] for database in dbs)
-    keyring_ok = (not keyring_expected) or keyring["matches"]
+    keyring_ok = keyring["matches"] if keyring_expected else (
+        (not keyring["present"]) if keyring_expect_absent else True
+    )
     return {
         "ok": files_ok and dbs_ok and keyring_ok,
         "files": files,
@@ -1512,6 +1555,7 @@ def verify_restore(entry, options=None):
         "dbs": dbs,
         "keyring": keyring,
         "keyringExpected": keyring_expected,
+        "keyringExpectAbsent": keyring_expect_absent,
         "expectedDbPaths": sorted(claimed_db_paths),
     }
 
@@ -1666,17 +1710,28 @@ def snapshot_active_account(custom_label=None, manual_email=None):
         if not any(file_tokens.values()):
             raise RuntimeError("No OAuth token files were found for the active session.")
         _patch_token_email(file_tokens, email)
-        keyring_policy = get_keyring_policy()
+        keyring_provider = get_keyring_provider()
+        current_keyring = (
+            get_keyring_credential({"refresh": True})
+            if keyring_provider and getattr(keyring_provider, "available", False)
+            else None
+        )
+        keyring_policy = get_keyring_policy({"credentialPresent": bool(current_keyring)})
         keyring = None
-        if keyring_policy["providerAvailable"]:
-            keyring = get_keyring_credential({"refresh": True, "email": email})
-            if keyring and canonical_email(keyring["email"]) != canonical_email(email):
-                raise RuntimeError(
-                    f"The Windows keyring belongs to {keyring['email']}, not {email}. "
-                    "Sign in again or resolve the keyring conflict before saving a profile."
-                )
-            if not keyring and keyring_policy["required"]:
-                warn("Profile saved without the required Windows keyring; capture one before switching Windows surfaces.")
+        if current_keyring and canonical_email(current_keyring["email"]) == canonical_email(email):
+            keyring = current_keyring
+        elif current_keyring and keyring_policy["required"]:
+            raise RuntimeError(
+                f"The Windows keyring belongs to {current_keyring['email']}, not {email}. "
+                "Sign in again or resolve the keyring conflict before saving a profile."
+            )
+        elif current_keyring:
+            warn(
+                f"The Windows keyring belongs to {current_keyring['email']}; "
+                "the profile was saved without it and the keyring was left untouched."
+            )
+        elif keyring_policy["required"]:
+            warn("Profile saved without the required Windows keyring; capture one before switching Windows surfaces.")
         completeness = assess_profile_completeness(
             {
                 "file_tokens": file_tokens,
@@ -1783,12 +1838,8 @@ def refresh_profile_metadata(entry, verification):
             db_tokens_by_path[store["path"]] = tokens
     db_tokens = merge_db_tokens_by_path(db_tokens_by_path)
 
-    keyring_policy = get_keyring_policy()
-    keyring = (
-        get_keyring_credential({"refresh": True, "email": email})
-        if keyring_policy["providerAvailable"]
-        else None
-    )
+    keyring = get_keyring_credential({"refresh": True})
+    keyring_policy = get_keyring_policy({"credentialPresent": bool(keyring)})
     if keyring and canonical_email(keyring["email"]) != wanted:
         warn(f"The Windows keyring belongs to {keyring['email']}; the profile was not refreshed with it.")
     fingerprints = {}
@@ -1846,8 +1897,13 @@ def restore_profile(profile):
         raise RuntimeError("Invalid or incomplete profile.")
 
     keyring_provider = get_keyring_provider()
-    keyring_policy = get_keyring_policy()
-    keyring_plan = plan_keyring_restore(entry, keyring_policy)
+    current_keyring = (
+        get_keyring_credential({"refresh": True})
+        if keyring_provider and getattr(keyring_provider, "available", False)
+        else None
+    )
+    keyring_policy = get_keyring_policy({"credentialPresent": bool(current_keyring)})
+    keyring_plan = plan_keyring_restore(entry, keyring_policy, current_keyring)
     keyring = None
     keyring_status = keyring_plan["action"]
     if keyring_status == "write":
@@ -1855,6 +1911,26 @@ def restore_profile(profile):
         if not keyring:
             keyring_status = "invalid"
             warn(f"Profile {entry['email']} carries an invalid keyring; it was not written.")
+            if keyring_policy["required"]:
+                raise RuntimeError(f"Profile {entry['email']} carries an invalid Windows keyring.")
+            if (
+                current_keyring
+                and canonical_email(current_keyring["email"]) != canonical_email(entry["email"])
+            ):
+                keyring_status = "delete"
+                warn(f"The foreign Windows keyring ({current_keyring['email']}) will be removed instead.")
+    elif keyring_status == "derive":
+        keyring = normalize_keyring_record(keyring_plan.get("record"), entry["email"])
+        if not keyring:
+            keyring_status = "invalid"
+            warn(f"Could not derive a valid keyring for {entry['email']}; the Windows credential was left untouched.")
+        else:
+            warn(f"Derived the Windows keyring for {entry['email']} from its profile token.")
+    elif keyring_status == "delete":
+        warn(
+            f"The Windows keyring belonged to {keyring_plan.get('currentEmail') or 'another account'}; "
+            f"it will be removed so it cannot override {entry['email']}."
+        )
     elif keyring_status == "missing":
         warn(f"Profile {entry['email']} has no captured keyring; Windows surfaces may need one live sign-in.")
     elif keyring_status == "unavailable":
@@ -1867,9 +1943,12 @@ def restore_profile(profile):
             db_result = write_profile_db_tokens(entry, entry["email"])
             if keyring:
                 keyring_provider.write(keyring)
+            elif keyring_status == "delete":
+                keyring_provider.delete(KEYRING_TARGET)
             verification = verify_restore(entry, {
                 "keyring": keyring,
                 "keyringExpected": bool(keyring),
+                "keyringExpectAbsent": keyring_status == "delete",
             })
             if not verification["ok"]:
                 diverged = [
@@ -1885,13 +1964,22 @@ def restore_profile(profile):
                     [f"keyring={verification['keyring'].get('email') or 'missing'} expected {entry['email']}"]
                     if verification.get("keyringExpected") and not verification["keyring"]["matches"]
                     else []
+                ) + (
+                    [f"keyring={verification['keyring'].get('email') or 'present'} expected absent"]
+                    if verification.get("keyringExpectAbsent") and verification["keyring"].get("present")
+                    else []
                 )
                 raise RuntimeError(
                     "Switch verification failed after writing. "
                     + (" | ".join(diverged) if diverged else "stores did not converge")
                 )
 
-            write_switch_state(build_switch_state(entry, verification))
+            write_switch_state(build_switch_state(entry, verification, {
+                "keyring": keyring,
+                "keyringStatus": keyring_status,
+                "keyringPolicy": keyring_policy["policy"],
+                "mustConverge": keyring_policy.get("mustConverge"),
+            }))
             refreshed_profile = refresh_profile_metadata(entry, verification)
             completeness = assess_profile_completeness(
                 {**entry, "keyring": keyring},
@@ -1905,6 +1993,7 @@ def restore_profile(profile):
                 "keyringStatus": keyring_status,
                 "keyringPolicy": keyring_policy["policy"],
                 "keyringRequired": bool(keyring_policy["required"]),
+                "keyringMustConverge": bool(keyring_policy.get("mustConverge")),
                 "verification": verification,
                 "completeness": completeness,
                 "complete": bool(entry.get("complete")) or completeness["complete"],
@@ -1947,17 +2036,28 @@ def build_login_profile(email, label=None):
         _patch_db_identity(tokens, email)
         db_tokens_by_path[db_store["path"]] = tokens
     db_tokens = merge_db_tokens_by_path(db_tokens_by_path)
-    keyring_policy = get_keyring_policy()
+    keyring_provider = get_keyring_provider()
+    current_keyring = (
+        get_keyring_credential({"refresh": True})
+        if keyring_provider and getattr(keyring_provider, "available", False)
+        else None
+    )
+    keyring_policy = get_keyring_policy({"credentialPresent": bool(current_keyring)})
     keyring = None
-    if keyring_policy["providerAvailable"]:
-        keyring = get_keyring_credential({"refresh": True, "email": email})
-        if keyring and canonical_email(keyring["email"]) != canonical_email(email):
-            raise RuntimeError(
-                f"The Windows keyring belongs to {keyring['email']}, not {email}. "
-                "Sign in again before adopting this login."
-            )
-        if not keyring and keyring_policy["required"]:
-            warn("The fresh login has no required Windows keyring; Windows surfaces may need one live sign-in.")
+    if current_keyring and canonical_email(current_keyring["email"]) == canonical_email(email):
+        keyring = current_keyring
+    elif current_keyring and keyring_policy["required"]:
+        raise RuntimeError(
+            f"The Windows keyring belongs to {current_keyring['email']}, not {email}. "
+            "Sign in again before adopting this login."
+        )
+    elif current_keyring:
+        warn(
+            f"The Windows keyring belongs to {current_keyring['email']}; "
+            "the login profile was saved without it."
+        )
+    elif keyring_policy["required"]:
+        warn("The fresh login has no required Windows keyring; Windows surfaces may need one live sign-in.")
     completeness = assess_profile_completeness(
         {
             "file_tokens": file_tokens,
@@ -2180,8 +2280,17 @@ def _list_linux_surfaces(proc_root="/proc", boot_time_ms=None, clock_ticks=None)
             started_at_ms = _parse_proc_start_time(proc_root, pid, boot, ticks)
         except OSError:
             started_at_ms = 0
+        ppid = 0
+        try:
+            with open(os.path.join(proc_root, pid, "status"), "r", encoding="utf-8", errors="replace") as handle:
+                match = re.search(r"^PPid:\s*(\d+)", handle.read(), re.MULTILINE)
+            if match:
+                ppid = int(match.group(1))
+        except OSError:
+            ppid = 0
         surfaces.append({
             "pid": int(pid),
+            "ppid": ppid,
             "kind": surface["kind"],
             "label": surface["label"],
             "command": command,
@@ -2321,10 +2430,15 @@ def evaluate_surfaces(surfaces, applied_at):
                 started_at_ms = 0
         kind = surface.get("kind", "unknown")
         counts[kind] = counts.get(kind, 0) + 1
+        orphan = bool(
+            kind == "agent-hub"
+            and int(surface.get("ppid") or 0) == 1
+        )
         enriched.append({
             **surface,
             "startedAtMs": started_at_ms,
             "startedAt": datetime.fromtimestamp(started_at_ms / 1000, timezone.utc).isoformat() if started_at_ms else surface.get("startedAt", ""),
+            "orphan": orphan,
             "stale": bool(applied_at_ms and started_at_ms and started_at_ms < applied_at_ms),
         })
     main_surface_kinds = {"desktop-wsl", "ide-wsl", "desktop-win", "ide-win"}
@@ -2333,10 +2447,16 @@ def evaluate_surfaces(surfaces, applied_at):
         for kind, count in counts.items()
         if count > 1 and kind in main_surface_kinds
     ]
+    orphan_hubs = [surface for surface in enriched if surface["orphan"]]
     return {
         "appliedAt": applied_at or "",
         "surfaces": enriched,
         "stale": [surface for surface in enriched if surface["stale"]],
+        "restartRequired": [
+            surface for surface in enriched
+            if surface["stale"] and not surface["orphan"]
+        ],
+        "orphanHubs": orphan_hubs,
         "duplicates": duplicates,
     }
 
@@ -2416,21 +2536,40 @@ try {
         [Runtime.InteropServices.Marshal]::Copy($cred.CredentialBlob, $bytes, 0, $bytes.Length)
     }
     $utf8 = [Text.Encoding]::UTF8.GetString($bytes)
-    $unicode = [Text.Encoding]::Unicode.GetString($bytes)
-    $combined = $utf8 + "\n" + $unicode
-    $emails = [regex]::Matches($combined, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') |
-        ForEach-Object { $_.Value } | Sort-Object -Unique
+    $raw = $utf8
+    $decoded = $null
+    try { $decoded = $utf8 | ConvertFrom-Json } catch { }
+    if (-not $decoded) {
+        $unicode = [Text.Encoding]::Unicode.GetString($bytes)
+        try {
+            $decoded = $unicode | ConvertFrom-Json
+            $raw = $unicode
+        } catch { }
+    }
+    $email = ''
+    if ($decoded) {
+        if ($decoded.id_token_email) { $email = [string]$decoded.id_token_email }
+        elseif ($decoded.email) { $email = [string]$decoded.email }
+        elseif ($decoded.token -and $decoded.token.email) { $email = [string]$decoded.token.email }
+    }
+    if ($email) {
+        $emails = @($email)
+    } else {
+        $emails = [regex]::Matches($raw, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+    }
     [pscustomobject]@{
         Found = $true
         TargetName = $cred.TargetName
         UserName = $cred.UserName
         BlobLength = $cred.CredentialBlobSize
         Persist = $cred.Persist
-        Raw = $utf8
+        Raw = $raw
+        Email = $email
         Emails = @($emails)
-        HasRefresh = ($combined -match 'refresh')
-        HasAccess = ($combined -match 'access')
-        HasIdToken = ($combined -match 'id_token')
+        HasRefresh = ($raw -match 'refresh_token')
+        HasAccess = ($raw -match 'access_token')
+        HasIdToken = ($raw -match 'id_token')
     } | ConvertTo-Json -Depth 4 -Compress
 }
 finally {
@@ -2452,14 +2591,18 @@ def parse_keyring_report(payload):
         emails = [raw_emails]
     else:
         emails = []
-    email = next((value for value in emails if isinstance(value, str) and "@" in value), "")
+    email = normalize_email(
+        (payload.get("Email") if payload else "")
+        or next((value for value in emails if isinstance(value, str) and "@" in value), "")
+        or ""
+    )
     return {
         "available": found,
         "provider": "windows-credential-manager",
         "target": KEYRING_TARGET,
         "username": str(payload.get("UserName") or "antigravity") if payload else "antigravity",
         "email": email,
-        "emails": emails,
+        "emails": [email] if email else emails,
         "hasRefreshToken": bool(payload and payload.get("HasRefresh")),
         "hasAccessToken": bool(payload and payload.get("HasAccess")),
         "hasIdToken": bool(payload and payload.get("HasIdToken")),
@@ -2487,11 +2630,10 @@ def parse_keyring_credential(payload):
         emails = [raw_emails]
     else:
         emails = []
-    email = next((value for value in emails if isinstance(value, str) and "@" in value), "")
     email = normalize_email(
-        email
-        or _extract_email(parsed)
+        _extract_email(parsed)
         or payload.get("Email")
+        or next((value for value in emails if isinstance(value, str) and "@" in value), "")
         or ""
     )
     if not email:
@@ -2726,55 +2868,166 @@ def set_keyring_policy_for_tests(policy):
     _KEYRING_CACHE["value"] = None
 
 
-def get_keyring_policy():
+def get_keyring_policy(options=None):
+    options = options or {}
     if _KEYRING_POLICY_OVERRIDE:
         return dict(_KEYRING_POLICY_OVERRIDE)
     provider = get_keyring_provider()
     provider_available = bool(provider and getattr(provider, "available", False))
     file_storage = os.name != "nt"
+    credential_present = options.get("credentialPresent")
     if not provider_available:
         return {
             "providerAvailable": False,
+            "credentialPresent": False,
             "policy": "unsupported",
             "required": False,
+            "mustConverge": False,
             "reason": "unsupported-platform",
             "wsl": file_storage,
         }
     if file_storage:
+        if credential_present:
+            return {
+                "providerAvailable": True,
+                "credentialPresent": True,
+                "policy": "mirror",
+                "required": False,
+                "mustConverge": True,
+                "reason": "windows-credential-present",
+                "wsl": True,
+            }
         return {
             "providerAvailable": True,
+            "credentialPresent": bool(credential_present),
             "policy": "optional",
             "required": False,
+            "mustConverge": False,
             "reason": "file-token-storage",
             "wsl": True,
         }
     return {
         "providerAvailable": True,
+        "credentialPresent": bool(credential_present),
         "policy": "managed",
         "required": True,
+        "mustConverge": True,
         "reason": "windows-credential-manager",
         "wsl": False,
     }
 
 
-def plan_keyring_restore(entry, policy=None):
+def derive_keyring_record(entry, fallback_email=None):
+    if not isinstance(entry, dict):
+        return None
+    file_tokens = normalize_file_tokens(entry.get("file_tokens") or entry)
+    source = None
+    for category in FILE_CATEGORIES:
+        candidate = file_tokens.get(category)
+        if candidate and _has_token_strings(candidate):
+            source = candidate
+            break
+    if not source:
+        return None
+
+    payload = _token_payload(source) or {}
+    email = normalize_email(
+        entry.get("email")
+        or fallback_email
+        or _extract_email(source)
+        or ""
+    )
+    if not email:
+        return None
+
+    refresh_token = payload.get("refresh_token") if _non_empty(payload.get("refresh_token")) else ""
+    access_token = payload.get("access_token") if _non_empty(payload.get("access_token")) else ""
+    expiry = payload.get("expiry") or payload.get("expires_at") or payload.get("expiresAt") or ""
+    if not refresh_token or not access_token or not expiry:
+        return None
+
+    raw = json.dumps({
+        "token": {
+            "access_token": access_token,
+            "token_type": payload.get("token_type") or "Bearer",
+            "refresh_token": refresh_token,
+            "expiry": expiry,
+            "expires_in": int(payload.get("expires_in") or 3600),
+        },
+        "auth_method": source.get("auth_method") or "consumer",
+        "id_token_email": email,
+    }, separators=(",", ":"))
+    return normalize_keyring_record({
+        "provider": "windows-credential-manager",
+        "target": KEYRING_TARGET,
+        "username": "antigravity",
+        "email": email,
+        "raw": raw,
+        "refreshFingerprint": token_fingerprint(json.loads(raw)),
+        "persist": 2,
+    }, email)
+
+
+def plan_keyring_restore(entry, policy=None, current_keyring=None):
     policy = policy or get_keyring_policy()
-    if not entry or not entry.get("keyring"):
-        return {
-            "action": "missing" if policy["required"] else "skip",
-            "required": bool(policy["required"]),
-            "reason": "keyring-required-missing" if policy["required"] else "keyring-optional",
-        }
     if not policy["providerAvailable"]:
         return {
             "action": "unavailable",
             "required": bool(policy["required"]),
+            "mustConverge": bool(policy.get("mustConverge")),
             "reason": "provider-unavailable",
         }
+
+    current = (
+        get_keyring_credential({"refresh": True})
+        if current_keyring is None
+        else current_keyring
+    )
+    entry = entry or {}
+    email = entry.get("email", "")
+    foreign = bool(
+        current
+        and email
+        and canonical_email(current["email"]) != canonical_email(email)
+    )
+
+    if entry.get("keyring"):
+        return {
+            "action": "write",
+            "required": bool(policy["required"]),
+            "mustConverge": bool(policy.get("mustConverge")),
+            "reason": "profile-keyring",
+        }
+    if foreign:
+        derived = derive_keyring_record(entry, email)
+        if derived:
+            return {
+                "action": "derive",
+                "required": bool(policy["required"]),
+                "mustConverge": True,
+                "reason": "derived-from-profile-token",
+                "record": derived,
+                "currentEmail": current.get("email", ""),
+            }
+        return {
+            "action": "delete",
+            "required": bool(policy["required"]),
+            "mustConverge": True,
+            "reason": "foreign-keyring-without-token",
+            "currentEmail": current.get("email", ""),
+        }
+    if policy["required"]:
+        return {
+            "action": "missing",
+            "required": True,
+            "mustConverge": True,
+            "reason": "keyring-required-missing",
+        }
     return {
-        "action": "write",
-        "required": bool(policy["required"]),
-        "reason": "profile-keyring",
+        "action": "skip",
+        "required": False,
+        "mustConverge": bool(policy.get("mustConverge")),
+        "reason": "keyring-optional",
     }
 
 
@@ -2942,14 +3195,15 @@ def read_windows_keyring(options=None):
 
 def get_keyring_report(refresh=False):
     provider = get_keyring_provider()
-    policy = get_keyring_policy()
     if not provider or not getattr(provider, "available", False):
+        policy = get_keyring_policy({"credentialPresent": False})
         return {
             "available": False,
             "providerAvailable": False,
             "credentialPresent": False,
             "policy": policy["policy"],
             "required": bool(policy["required"]),
+            "mustConverge": bool(policy.get("mustConverge")),
             "provider": getattr(provider, "id", "none"),
             "target": KEYRING_TARGET,
             "managed": False,
@@ -2958,22 +3212,27 @@ def get_keyring_report(refresh=False):
     if not refresh and _KEYRING_CACHE["value"] and time.monotonic() - _KEYRING_CACHE["at"] < 30:
         return json.loads(json.dumps(_KEYRING_CACHE["value"]))
     record = get_keyring_credential({"refresh": True})
+    policy = get_keyring_policy({"credentialPresent": bool(record)})
     if record:
         report = {
             **redacted_keyring_record(record),
             "available": True,
             "providerAvailable": True,
             "credentialPresent": True,
+            "email": record.get("email", ""),
             "policy": policy["policy"],
             "required": bool(policy["required"]),
+            "mustConverge": bool(policy.get("mustConverge")),
         }
     else:
         report = {
             "available": False,
             "providerAvailable": True,
             "credentialPresent": False,
+            "email": "",
             "policy": policy["policy"],
             "required": bool(policy["required"]),
+            "mustConverge": bool(policy.get("mustConverge")),
             "provider": getattr(provider, "id", "windows-credential-manager"),
             "target": KEYRING_TARGET,
             "managed": True,
@@ -3389,9 +3648,10 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
         warnings.append({
             "code": "keyring-mismatch",
             "severity": "error",
+            "blocking": True,
             "message": f"Windows Credential Manager {keyring.get('target')} is {keyring['email']}, "
-                       f"but the active account is {session['email']}; reapply the target profile "
-                       "or sign in again.",
+                       f"but the active account is {session['email']}; apply the target profile "
+                       "to reconcile the keyring.",
         })
 
     if keyring and keyring.get("required"):
@@ -3405,6 +3665,7 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
             warnings.append({
                 "code": "keyring-profile-missing",
                 "severity": "warning",
+                "blocking": False,
                 "message": "Profiles without a captured keyring: "
                            + ", ".join(missing_keyring)
                            + ". Sign in to each account and run agy-switch save before switching.",
@@ -3414,6 +3675,7 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
         warnings.append({
             "code": "quota-rate-limit",
             "severity": "warning",
+            "blocking": False,
             "message": "A recent 429 / RESOURCE_EXHAUSTED / quota signal was found in the local logs. "
                        "This is informational; the switcher will not change accounts automatically.",
         })
@@ -3424,6 +3686,7 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
         warnings.append({
             "code": "quota-exhausted",
             "severity": "warning",
+            "blocking": False,
             "message": "Local quota data marks these models as exhausted: "
                        + ", ".join(exhausted_models)
                        + ".",
@@ -3434,12 +3697,14 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
             warnings.append({
                 "code": "store-conflict",
                 "severity": "error",
+                "blocking": True,
                 "message": "Multiple identities: " + ", ".join(conflict.get("emails", [])),
             })
         elif conflict["type"] == "database-identity-mismatch":
             warnings.append({
                 "code": "store-conflict",
                 "severity": "error",
+                "blocking": True,
                 "message": "Database identity mismatch: "
                 + " vs ".join(conflict.get("emails", []))
                 + f" ({conflict.get('path')})",
@@ -3452,21 +3717,42 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
             warnings.append({
                 "code": "store-conflict",
                 "severity": "error",
+                "blocking": True,
                 "message": f"Expected {conflict.get('targetEmail')}; divergent: {divergent}",
             })
 
-    for surface in surface_report["stale"]:
+    restart_required = surface_report.get("restartRequired") or [
+        surface for surface in surface_report["stale"] if not surface.get("orphan")
+    ]
+    if restart_required:
+        detail = ", ".join(
+            f"{surface['label']} (PID {surface.get('pid') or '?'})"
+            for surface in restart_required
+        )
         warnings.append({
             "code": "stale-surface",
-            "severity": "error" if session.get("conflicts") else "warning",
-            "message": f"{surface['label']} (PID {surface.get('pid') or '?'}) started before the last switch "
-                       f"({surface.get('startedAt') or 'unknown'}); restart it to reload the token.",
-            "surface": surface,
+            "severity": "warning",
+            "blocking": False,
+            "message": f"{len(restart_required)} surface(s) started before the last switch; "
+                       f"restart them to reload the token: {detail}.",
+            "surfaces": restart_required,
+        })
+    orphan_hubs = surface_report.get("orphanHubs") or []
+    if orphan_hubs:
+        detail = ", ".join(f"PID {surface.get('pid') or '?'}" for surface in orphan_hubs)
+        warnings.append({
+            "code": "orphan-hub",
+            "severity": "warning",
+            "blocking": False,
+            "message": f"{len(orphan_hubs)} orphan agent hub(s) are still listening ({detail}); "
+                       "close them to free resources.",
+            "surfaces": orphan_hubs,
         })
     for duplicate in surface_report["duplicates"]:
         warnings.append({
             "code": "duplicate-surface",
             "severity": "warning",
+            "blocking": False,
             "message": f"{duplicate['count']} {duplicate['kind']} processes are running; close the duplicates.",
             "duplicate": duplicate,
         })
@@ -3474,14 +3760,16 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
         warnings.append({
             "code": "permissions",
             "severity": "warning",
+            "blocking": False,
             "message": f"{permission['path']} has mode {permission['mode']}; expected 600.",
             "permission": permission,
         })
     for warning in last_warnings():
-        warnings.append({"code": "vault", "severity": "warning", "message": warning})
+        warnings.append({"code": "vault", "severity": "warning", "blocking": False, "message": warning})
 
     return {
-        "ok": not any(warning["severity"] == "error" for warning in warnings),
+        "ok": not any(warning.get("blocking") for warning in warnings),
+        "healthy": not warnings,
         "activeSession": {
             "email": session.get("email", ""),
             "targetEmail": session.get("target_email", ""),
@@ -3492,6 +3780,8 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
             "targetEmail": state.get("targetEmail", "") if isinstance(state, dict) else "",
         },
         "surfaces": surface_report,
+        "restartRequired": restart_required,
+        "orphanHubs": orphan_hubs,
         "permissions": permissions,
         "keyring": keyring,
         "quota": quota,
@@ -3510,7 +3800,10 @@ def cmd_doctor(as_json=False):
         print(f"Switch applied at: {report['switchState']['appliedAt'] or '(none)'}")
         keyring = report.get("keyring") or {}
         if keyring.get("available"):
-            print(f"Keyring: {keyring.get('target')} -> {keyring.get('email') or '(no email)'} (managed)")
+            print(
+                f"Keyring: {keyring.get('target')} -> {keyring.get('email') or '(no email)'} "
+                f"({keyring.get('policy') or 'managed'})"
+            )
         else:
             print(f"Keyring: not available ({keyring.get('reason') or 'unknown'})")
         quota = report.get("quota") or {}
@@ -3693,7 +3986,11 @@ def cmd_load(query):
 
     label = profile.get("label") or email
     verified = result.get("verification", {}).get("ok", False)
-    print(f"Switched to '[{label}]' ({email}); verified={str(verified).lower()}. Reload the Antigravity IDE window to apply it.")
+    keyring_status = result.get("keyringStatus", "unknown")
+    print(
+        f"Switched to '[{label}]' ({email}); verified={str(verified).lower()}; "
+        f"keyring={keyring_status}. Reload the Antigravity IDE window to apply it."
+    )
     return 0
 
 

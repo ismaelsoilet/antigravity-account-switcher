@@ -4,6 +4,51 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.8 — 2026-11-25
+
+### Fixed
+
+- **Keyring reconciliation on WSL/Windows hybrids.** A Windows Credential
+  Manager entry that still belongs to another account is no longer left in
+  place. `restoreProfile` derives the target keyring from the profile token
+  (`standaloneToken` → `cliToken` → `oauthCreds`), writes it, and verifies the
+  email and refresh-token fingerprint. If the profile has no usable token, the
+  foreign credential is removed after the normal capture/rollback transaction.
+- **Saving is no longer deadlocked by a foreign keyring.** On a file-storage
+  host (WSL/Linux), `snapshotActiveAccount` and `buildLoginProfile` save the
+  files/databases, record `keyring: null`, and warn instead of throwing. Native
+  Windows keeps the strict `required` behavior.
+- **Keyring/Doctor conflict duplication.** A keyring divergence is reported as
+  `keyring-mismatch` instead of also generating `multiple-emails` and
+  `target-mismatch`. The Doctor now has `blocking` warnings, an `ok` flag for
+  identity safety, a `healthy` flag for all warnings, aggregated
+  `stale-surface` reports, and separate `orphan-hub` detection (`PPID=1`).
+- **Keyring identity parsing.** The reader prefers `id_token_email`, then
+  `email`/JWT claims, and only then a regex. It decodes UTF-8 first and
+  UTF-16LE only as a fallback, instead of concatenating both.
+- **Switch state** records `keyringStatus` (`write`/`derive`/`delete`/`skip`/
+  `missing`), `keyringPolicy` and `keyringMustConverge`; verification covers
+  the derived and absent-keyring cases.
+
+### Changed
+
+- The dashboard badge shows `Keyring divergent: <email>` when the credential
+  does not match the active account, and `Keyring optional` for file-storage
+  hosts instead of implying the keyring is managed.
+- The switch confirmation no longer says the keyring "will not block" on a host
+  with a live Windows credential; it states whether the keyring will be
+  reconciled, verified or left absent.
+- `agy-switch load` prints the keyring action.
+
+### Tests
+
+- 71 JavaScript tests, 69 Python tests, 1 opt-in real-keyring test skipped
+  (round-trip against `gemini:antigravity.test` passes when enabled).
+- New coverage: derive from token, delete fallback, foreign-keyring save on
+  WSL, required-keyring rejection on Windows, `id_token_email` precedence,
+  keyring-only conflict deduplication, advisory `ok`/`healthy`, and orphan-hub
+  separation.
+
 ## 1.8.7 — 2026-11-01
 
 ### Fixed

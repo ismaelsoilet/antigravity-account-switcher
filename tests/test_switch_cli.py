@@ -97,6 +97,7 @@ class TestSwitchCLI(unittest.TestCase):
         switch.set_keyring_provider_for_tests(self.keyring)
 
     def tearDown(self):
+        switch.set_keyring_policy_for_tests(None)
         if self.previous_home is None:
             os.environ.pop("AGY_SWITCH_HOME", None)
         else:
@@ -951,6 +952,113 @@ class TestSwitchCLI(unittest.TestCase):
             "new@example.com",
         )
 
+    def test_restore_derives_keyring_from_target_token(self):
+        self.keyring = FakeKeyringProvider(make_keyring_record("old@example.com"))
+        switch.set_keyring_provider_for_tests(self.keyring)
+
+        result = switch.restore_profile({
+            "email": "new@example.com",
+            "label": "New",
+            "complete": True,
+            "file_tokens": {"cliToken": make_token("new@example.com")},
+            "db_tokens_by_path": {},
+        })
+
+        self.assertEqual(result["keyringStatus"], "derive")
+        self.assertEqual(self.keyring.record["email"], "new@example.com")
+        self.assertTrue(result["verification"]["keyring"]["matches"])
+
+    def test_restore_deletes_foreign_keyring_without_a_derivable_token(self):
+        self.keyring = FakeKeyringProvider(make_keyring_record("old@example.com"))
+        switch.set_keyring_provider_for_tests(self.keyring)
+        access_only = {
+            "token": {
+                "access_token": "access-only",
+                "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z",
+            },
+            "auth_method": "consumer",
+            "id_token_email": "new@example.com",
+        }
+
+        result = switch.restore_profile({
+            "email": "new@example.com",
+            "label": "New",
+            "complete": True,
+            "file_tokens": {"standaloneToken": access_only},
+            "db_tokens_by_path": {},
+        })
+
+        self.assertEqual(result["keyringStatus"], "delete")
+        self.assertIsNone(self.keyring.record)
+        self.assertFalse(result["verification"]["keyring"]["present"])
+
+    def test_parse_keyring_credential_prefers_id_token_email(self):
+        raw = json.dumps({
+            "token": {"access_token": "a", "refresh_token": "r", "expiry": "2099-01-01T00:00:00Z"},
+            "id_token_email": "primary@example.com",
+        })
+        parsed = switch.parse_keyring_credential({
+            "Found": True,
+            "TargetName": switch.KEYRING_TARGET,
+            "UserName": "antigravity",
+            "BlobLength": len(raw),
+            "Emails": ["secondary@example.com"],
+            "Raw": raw,
+        })
+
+        self.assertEqual(parsed["email"], "primary@example.com")
+
+    def test_detect_sessions_reports_keyring_divergence_without_duplicate_conflict(self):
+        self.keyring = FakeKeyringProvider(make_keyring_record("old@example.com"))
+        switch.set_keyring_provider_for_tests(self.keyring)
+        self.write_token("standaloneToken", make_token("new@example.com"))
+        switch.write_switch_state({
+            "targetEmail": "new@example.com",
+            "appliedAt": "2026-11-25T18:46:12.678Z",
+        })
+
+        session = switch.detect_sessions(include_keyring=True)
+
+        self.assertTrue(any(conflict["type"] == "keyring-mismatch" for conflict in session["conflicts"]))
+        self.assertFalse(any(conflict["type"] == "multiple-emails" for conflict in session["conflicts"]))
+        self.assertFalse(any(conflict["type"] == "target-mismatch" for conflict in session["conflicts"]))
+
+    def test_doctor_restart_advisory_is_not_blocking(self):
+        self.write_token("standaloneToken", make_token("only@example.com"))
+        switch.write_switch_state({
+            "targetEmail": "only@example.com",
+            "appliedAt": "2026-11-25T18:46:12.678Z",
+        })
+
+        report = switch.get_doctor_report(
+            surfaces=[{
+                "pid": 321,
+                "kind": "agent-hub",
+                "label": "Antigravity agent hub",
+                "startedAtMs": 1000,
+                "source": "test",
+            }],
+            preferred_store="standaloneToken",
+            keyring={"available": False},
+            quota={"available": False, "models": [], "signals": []},
+        )
+
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["healthy"])
+        self.assertTrue(any(warning["code"] == "stale-surface" for warning in report["warnings"]))
+
+    def test_evaluate_surfaces_separates_orphan_hubs(self):
+        report = switch.evaluate_surfaces([
+            {"pid": 1, "ppid": 1, "kind": "agent-hub", "label": "Orphan", "startedAtMs": 1000},
+            {"pid": 2, "ppid": 42, "kind": "agent-hub", "label": "Live", "startedAtMs": 2000},
+        ], "1970-01-01T00:00:03Z")
+
+        self.assertEqual(len(report["orphanHubs"]), 1)
+        self.assertEqual(report["orphanHubs"][0]["pid"], 1)
+        self.assertEqual(len(report["restartRequired"]), 1)
+        self.assertEqual(report["restartRequired"][0]["pid"], 2)
+
     def test_missing_keyring_is_optional_on_file_storage(self):
         self.keyring = FakeKeyringProvider(make_keyring_record("key@example.com"))
         switch.set_keyring_provider_for_tests(self.keyring)
@@ -981,12 +1089,31 @@ class TestSwitchCLI(unittest.TestCase):
         self.assertEqual(result["keyringStatus"], "skip")
         self.assertIsNone(result["keyring"])
 
-    def test_snapshot_rejects_keyring_from_another_account(self):
+    def test_snapshot_saves_without_a_foreign_keyring_on_wsl(self):
         self.keyring = FakeKeyringProvider(make_keyring_record("other@example.com"))
         switch.set_keyring_provider_for_tests(self.keyring)
         self.write_token("cliToken", make_token("key@example.com"))
 
-        with self.assertRaisesRegex(RuntimeError, "stores disagree|keyring belongs"):
+        entry = switch.snapshot_active_account("Key", "key@example.com")
+
+        self.assertEqual(entry["email"], "key@example.com")
+        self.assertIsNone(entry["keyring"])
+        self.assertTrue(any("keyring belongs" in warning for warning in switch.last_warnings()))
+
+    def test_snapshot_rejects_a_foreign_keyring_when_required(self):
+        self.keyring = FakeKeyringProvider(make_keyring_record("other@example.com"))
+        switch.set_keyring_provider_for_tests(self.keyring)
+        switch.set_keyring_policy_for_tests({
+            "providerAvailable": True,
+            "credentialPresent": True,
+            "policy": "managed",
+            "required": True,
+            "mustConverge": True,
+            "wsl": False,
+        })
+        self.write_token("cliToken", make_token("key@example.com"))
+
+        with self.assertRaisesRegex(RuntimeError, "keyring belongs"):
             switch.snapshot_active_account("Key", "key@example.com")
 
     def test_verify_restore_rejects_empty_claimed_database(self):

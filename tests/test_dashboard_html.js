@@ -103,5 +103,16 @@ assert.ok(optionalKeyringHtml.includes('data-action="switch"'));
 assert.ok(optionalKeyringHtml.includes('Keyring optional'));
 assert.ok(!optionalKeyringHtml.includes('Keyring missing'));
 
+const divergentKeyringHtml = renderDashboardHtml({
+    ...snapshot,
+    keyring: {
+        available: true,
+        managed: true,
+        email: 'old@example.com'
+    }
+}, 'div123');
+assert.ok(divergentKeyringHtml.includes('Keyring divergent'));
+assert.ok(divergentKeyringHtml.includes('old@example.com'));
+
 assert.ok(renderDashboardLoadingHtml().includes('Loading accounts and quota'));
 console.log('Dashboard HTML tests passed');

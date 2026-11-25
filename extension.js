@@ -58,6 +58,8 @@ function describeSessionConflicts(session) {
                 .map(store => `${storeLabel(store)}=${store.email}`)
                 .join(', ');
             lines.push(`Expected ${conflict.targetEmail}; divergent stores: ${divergent}`);
+        } else if (conflict.type === 'keyring-mismatch') {
+            lines.push(`Windows keyring is ${conflict.email}; expected ${conflict.targetEmail}`);
         }
     }
     return lines.join('\n') || 'No conflict details available.';
@@ -149,7 +151,10 @@ function getPreferredStore() {
 }
 
 async function getActiveAccountInfo() {
-    const session = tokenManager.detectSessions({ preferredStore: getPreferredStore() });
+    const session = tokenManager.detectSessions({
+        preferredStore: getPreferredStore(),
+        includeKeyring: true
+    });
     const profiles = tokenManager.loadProfiles();
     const matched = getProfileEntry(profiles, session.email);
 
@@ -461,10 +466,15 @@ async function switchAccount(email, label) {
         return;
     }
 
-    const keyringPolicy = typeof tokenManager.getKeyringPolicy === 'function'
-        ? tokenManager.getKeyringPolicy()
+    const keyringReport = typeof tokenManager.getKeyringReport === 'function'
+        ? tokenManager.getKeyringReport({ refresh: false })
         : null;
-    const keyringRequired = Boolean(keyringPolicy && keyringPolicy.required);
+    const keyringRequired = Boolean(keyringReport && keyringReport.required);
+    const keyringEmail = keyringReport && keyringReport.email ? keyringReport.email : '';
+    const keyringForeign = Boolean(
+        keyringEmail
+        && tokenManager.canonicalEmail(keyringEmail) !== tokenManager.canonicalEmail(profile.email)
+    );
     const hasDbTokens = Object.keys(profile.db_tokens || {}).length > 0;
     const hasFileTokens = Boolean(profile.file_tokens && (
         profile.file_tokens.cliToken || profile.file_tokens.standaloneToken || profile.file_tokens.oauthCreds
@@ -474,12 +484,17 @@ async function switchAccount(email, label) {
         'Antigravity IDE will reload to apply this account to the IDE, Antigravity Desktop and the CLI.',
         'Please save all open files before continuing.'
     ];
-    if (keyringRequired) {
-        details.push(profile.keyring
-            ? 'The Windows keyring is written and verified; if another surface is still signed into a different account, reload/restart it after this switch.'
-            : 'This profile has no Windows keyring; Windows surfaces may need one live sign-in after the switch.');
+    if (keyringForeign) {
+        details.push(
+            `The Windows keyring currently belongs to ${keyringEmail}; it will be reconciled to ${profile.email} `
+            + 'from the profile token, or removed if that is not possible.'
+        );
+    } else if (keyringReport && keyringReport.credentialPresent) {
+        details.push('The Windows keyring already matches this account and will be verified.');
+    } else if (keyringRequired) {
+        details.push('This profile has no Windows keyring; Windows surfaces may need one live sign-in after the switch.');
     } else {
-        details.push('This host uses file-based token storage; the Windows keyring is optional and will not block the switch.');
+        details.push('No Windows keyring credential is present; files and databases will be applied.');
     }
     if (!hasDbTokens) details.push('This profile has no explicit database tokens; the IDE database will be left unchanged unless the profile supplies a merged identity.');
     if (!hasFileTokens) details.push('This profile has no OAuth token files; local token files will be cleared and you may need to sign in again.');
@@ -501,7 +516,7 @@ async function switchAccount(email, label) {
     try {
         const result = tokenManager.restoreProfile(profile);
         conflictLogKeys.clear();
-        log(`Switched to ${profile.email}. DB written: ${result.db.written.length}; files written: ${result.files.written.length}; files removed: ${result.files.removed.length}; verified: ${result.verification.ok}; complete: ${result.complete}.`);
+        log(`Switched to ${profile.email}. Keyring: ${result.keyringStatus}; policy: ${result.keyringPolicy}; DB written: ${result.db.written.length}; files written: ${result.files.written.length}; files removed: ${result.files.removed.length}; verified: ${result.verification.ok}; complete: ${result.complete}.`);
         if (result.db.skipped) {
             const reason = result.db.reason || 'no Antigravity database was found';
             log(`Database state was left unchanged: ${reason}.`);
@@ -1084,7 +1099,10 @@ class DashboardViewProvider {
     }
 
     buildSnapshot(quotaOverride, loading = false) {
-        const session = tokenManager.detectSessions({ preferredStore: getPreferredStore() });
+        const session = tokenManager.detectSessions({
+        preferredStore: getPreferredStore(),
+        includeKeyring: true
+    });
         const profiles = tokenManager.loadProfiles();
         const keyring = tokenManager.getKeyringReport();
         const localQuota = tokenManager.getQuotaReport({ live: false, refresh: false });

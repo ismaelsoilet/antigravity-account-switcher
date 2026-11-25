@@ -1204,14 +1204,34 @@ test('saveProfiles does not clobber a non-empty backup with an empty vault', () 
     assert.ok(backup['backup@example.com']);
 });
 
-test('snapshot rejects a keyring that belongs to another account', async () => {
+test('snapshot on WSL saves without a foreign keyring and reports it', async () => {
     resetState();
     installKeyring(keyringRecord('other@example.com'));
     writeToken('cliToken', makeToken('key@example.com'));
 
+    const entry = tokenManager.snapshotActiveAccount('Key', 'key@example.com');
+
+    assert.strictEqual(entry.email, 'key@example.com');
+    assert.strictEqual(entry.keyring, null);
+    assert.ok(tokenManager.getLastLoadWarnings().some(warning => /keyring belongs/i.test(warning)));
+});
+
+test('snapshot rejects a foreign keyring when the policy is required', async () => {
+    resetState();
+    installKeyring(keyringRecord('other@example.com'));
+    tokenManager.setKeyringPolicyForTests({
+        providerAvailable: true,
+        credentialPresent: true,
+        policy: 'managed',
+        required: true,
+        mustConverge: true,
+        wsl: false
+    });
+    writeToken('cliToken', makeToken('key@example.com'));
+
     assert.throws(
         () => tokenManager.snapshotActiveAccount('Key', 'key@example.com'),
-        /stores disagree|keyring belongs/i
+        /keyring belongs/i
     );
 });
 
@@ -1233,6 +1253,122 @@ test('getDoctorReport flags a keyring mismatch', async () => {
 
     assert.strictEqual(report.ok, false);
     assert.ok(report.warnings.some(warning => warning.code === 'keyring-mismatch'));
+});
+
+test('restoreProfile derives a keyring from the target token when a foreign keyring exists', async () => {
+    resetState();
+    const state = installKeyring(keyringRecord('old@example.com'));
+
+    const result = tokenManager.restoreProfile({
+        email: 'new@example.com',
+        label: 'New',
+        complete: true,
+        file_tokens: { standaloneToken: makeToken('new@example.com') },
+        db_tokens: {},
+        db_tokens_by_path: {}
+    });
+
+    assert.strictEqual(result.keyringStatus, 'derive');
+    assert.strictEqual(state.record.email, 'new@example.com');
+    assert.strictEqual(result.verification.keyring.matches, true);
+});
+
+test('restoreProfile deletes a foreign keyring when the target token cannot supply one', async () => {
+    resetState();
+    const state = installKeyring(keyringRecord('old@example.com'));
+    const accessOnly = {
+        token: {
+            access_token: 'access-only',
+            token_type: 'Bearer',
+            expiry: '2099-01-01T00:00:00Z'
+        },
+        auth_method: 'consumer',
+        id_token_email: 'new@example.com'
+    };
+
+    const result = tokenManager.restoreProfile({
+        email: 'new@example.com',
+        label: 'New',
+        complete: true,
+        file_tokens: { standaloneToken: accessOnly },
+        db_tokens: {},
+        db_tokens_by_path: {}
+    });
+
+    assert.strictEqual(result.keyringStatus, 'delete');
+    assert.strictEqual(state.record, null);
+    assert.strictEqual(result.verification.keyring.present, false);
+});
+
+test('parseKeyringCredential prefers id_token_email over regex matches', async () => {
+    const raw = JSON.stringify({
+        token: { access_token: 'a', refresh_token: 'r', expiry: '2099-01-01T00:00:00Z' },
+        id_token_email: 'primary@example.com'
+    });
+    const parsed = tokenManager.parseKeyringCredential({
+        Found: true,
+        TargetName: tokenManager.KEYRING_TARGET,
+        UserName: 'antigravity',
+        BlobLength: raw.length,
+        Emails: ['secondary@example.com'],
+        Raw: raw
+    });
+
+    assert.strictEqual(parsed.email, 'primary@example.com');
+});
+
+test('detectSessions reports keyring divergence without duplicating store conflicts', async () => {
+    resetState();
+    installKeyring(keyringRecord('old@example.com'));
+    writeToken('standaloneToken', makeToken('new@example.com'));
+    tokenManager.writeSwitchState({
+        targetEmail: 'new@example.com',
+        appliedAt: new Date().toISOString()
+    });
+
+    const session = tokenManager.detectSessions({ includeKeyring: true });
+
+    assert.ok(session.conflicts.some(conflict => conflict.type === 'keyring-mismatch'));
+    assert.ok(!session.conflicts.some(conflict => conflict.type === 'multiple-emails'));
+    assert.ok(!session.conflicts.some(conflict => conflict.type === 'target-mismatch'));
+});
+
+test('getDoctorReport treats restart advisories as non-blocking', async () => {
+    resetState();
+    writeToken('standaloneToken', makeToken('only@example.com'));
+    tokenManager.writeSwitchState({
+        targetEmail: 'only@example.com',
+        appliedAt: new Date(Date.now() - 60000).toISOString()
+    });
+
+    const report = tokenManager.getDoctorReport({
+        preferredStore: 'standaloneToken',
+        keyring: { available: false },
+        quota: { available: false, models: [], signals: [] },
+        surfaces: [{
+            pid: 321,
+            kind: 'agent-hub',
+            label: 'Antigravity agent hub',
+            startedAtMs: Date.now() - 120000,
+            source: 'test'
+        }]
+    });
+
+    assert.strictEqual(report.ok, true);
+    assert.strictEqual(report.healthy, false);
+    assert.ok(report.warnings.some(warning => warning.code === 'stale-surface'));
+});
+
+test('evaluateSurfaces separates orphan hubs from restart candidates', async () => {
+    const report = tokenManager.evaluateSurfaces([
+        { pid: 1, ppid: 1, kind: 'agent-hub', label: 'Orphan', startedAtMs: 1000 },
+        { pid: 2, ppid: 42, kind: 'agent-hub', label: 'Live', startedAtMs: 2000 }
+    ], new Date(3000).toISOString());
+
+    assert.strictEqual(report.orphanHubs.length, 1);
+    assert.strictEqual(report.orphanHubs[0].pid, 1);
+    assert.strictEqual(report.restartRequired.length, 1);
+    assert.strictEqual(report.restartRequired[0].pid, 2);
 });
 
 test('parseQuotaPayload normalizes percentages and reset times', async () => {

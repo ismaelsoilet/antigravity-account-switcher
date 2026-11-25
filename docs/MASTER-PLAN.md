@@ -1,7 +1,7 @@
 # Master Development Plan — Secure, TOS-Safe Account Switcher
 
 Status: active, 2026-10-31
-Current build: `1.8.7` (keyring policy, strict DB verification, WSL-safe Add account)
+Current build: `1.8.8` (keyring reconciliation, advisory Doctor, orphan-hub cleanup)
 Next code milestone: `1.9.0` (vault encryption, Open VSX, hardening)
 
 ## 1. Product principles
