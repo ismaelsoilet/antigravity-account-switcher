@@ -1325,6 +1325,35 @@ class TestSwitchCLI(unittest.TestCase):
         self.assertEqual(normalized["t3Token"]["id_token_email"], "old@example.com")
         self.assertNotIn("writer_id", normalized["t3Token"])
 
+    def test_t3_token_is_not_an_identity_store(self):
+        target = os.path.join(
+            self.home, ".t3", "userdata", "providers", "antigravity",
+            "provider-hash", "antigravity-acp", "antigravity-oauth-token",
+        )
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump(make_token("t3-only@example.com"), handle)
+        self.assertFalse(
+            any(store["category"] == "t3Token" for store in switch._read_file_stores())
+        )
+
+    def test_t3_write_failure_is_non_blocking(self):
+        target = os.path.join(
+            self.home, ".t3", "userdata", "providers", "antigravity",
+            "provider-hash", "antigravity-acp", "antigravity-oauth-token",
+        )
+        acp_dir = os.path.dirname(target)
+        os.makedirs(acp_dir, exist_ok=True)
+        os.chmod(acp_dir, 0o500)
+        try:
+            result = switch.write_file_tokens({"cliToken": make_token("safe@example.com")}, "safe@example.com")
+            self.assertTrue(result["written"])
+            self.assertTrue(
+                any("T3 token was not updated" in warning for warning in switch.last_warnings())
+            )
+        finally:
+            os.chmod(acp_dir, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

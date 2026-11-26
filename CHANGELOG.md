@@ -4,6 +4,21 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.10 — 2026-11-26
+
+### Fixed
+
+- **T3 can no longer block a switch.** T3's token mirror is excluded from
+  identity conflicts, switch-state diffs and `verify_restore`; a failed T3
+  write is a warning instead of a rollback. A T3 problem can no longer prevent
+  the Antigravity IDE, Desktop and CLI from switching together.
+- **The installer keeps the previous extension folder while Antigravity is
+  running.** Removing it under a live extension host produced
+  `Unable to read ...<old>/package.json` and left the running dashboard on the
+  old account until a restart.
+- **T3 opt-out.** `AGY_SWITCH_T3=0` skips the T3 token copy and its restart;
+  the default remains automatic and best-effort.
+
 ## 1.8.9 — 2026-11-26
 
 ### Added

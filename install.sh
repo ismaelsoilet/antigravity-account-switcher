@@ -163,8 +163,16 @@ cleanup_duplicates() {
         [ -e "$candidate" ] || continue
         [ "$candidate" = "$keep" ] && continue
         if grep -q '"name"[[:space:]]*:[[:space:]]*"antigravity-account-switcher"' "$candidate/package.json" 2>/dev/null; then
-            note "Removing duplicate/old copy: $candidate"
-            run rm -rf "$candidate"
+            # Removing the folder under a running extension host makes the
+            # loaded extension fail with "unable to read <old>/package.json"
+            # and can leave the dashboard/account stale until a restart.
+            if ! command -v pgrep >/dev/null 2>&1 || \
+               pgrep -f 'Antigravity( IDE)?\.exe|antigravity-ide-server/bin|\.gemini/bin/agy --hub|language_server' >/dev/null 2>&1; then
+                note "Keeping previous copy while Antigravity is running: $candidate"
+            else
+                note "Removing duplicate/old copy: $candidate"
+                run rm -rf "$candidate"
+            fi
         fi
     done
 }

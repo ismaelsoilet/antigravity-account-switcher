@@ -1575,6 +1575,14 @@ test('t3Token is discovered and cloned from cliToken', async () => {
     const written = JSON.parse(fs.readFileSync(t3Path, 'utf-8'));
     assert.strictEqual(written.id_token_email, 't3@example.com');
     assert.ok(!('writer_id' in written));
+    assert.ok(!tokenManager.readFileStores().some(store => store.category === 't3Token'));
+    try {
+        process.env.AGY_SWITCH_T3 = '0';
+        const skipped = tokenManager.writeTokensToFiles({ cliToken: makeToken('skip@example.com') }, 'skip@example.com');
+        assert.ok(!skipped.written.includes(t3Path));
+    } finally {
+        delete process.env.AGY_SWITCH_T3;
+    }
     fs.rmSync(path.join(home, '.t3'), { recursive: true, force: true });
 });
 

@@ -494,6 +494,7 @@ function diffAgainstSwitchState(state) {
     const targetCanonical = canonicalEmail(targetEmail);
 
     for (const file of snapshot.files) {
+        if (file.category === 't3Token') continue;
         const previous = expected.get(file.path);
         if (!previous || !previous.exists) {
             if (file.exists && file.email && canonicalEmail(file.email) !== targetCanonical) {
@@ -787,6 +788,9 @@ function readFileStores() {
     const output = [];
     const paths = getTokenFilePaths();
     for (const category of FILE_CATEGORIES) {
+        // T3's copy mirrors the CLI token; it is not an independent identity
+        // store and must never block a switch or create a conflict.
+        if (category === 't3Token') continue;
         for (const tokenPath of paths[category]) {
             const store = readTokenStore(category, tokenPath);
             if (store) output.push(store);
@@ -1506,12 +1510,19 @@ function writeTokensToFiles(fileTokens, email) {
     const written = [];
     const removed = [];
     const failed = [];
+    const warnings = [];
+    const t3Enabled = !['0', 'false', 'no', 'off'].includes(
+        String(process.env.AGY_SWITCH_T3 ?? '1').trim().toLowerCase()
+    );
 
     for (const category of FILE_CATEGORIES) {
+        if (category === 't3Token' && !t3Enabled) continue;
         const token = normalized[category];
         const targets = paths[category];
 
         if (!token) {
+            // T3 owns its copy; a switch must not delete it.
+            if (category === 't3Token') continue;
             for (const target of targets) {
                 try {
                     if (fs.existsSync(target)) {
@@ -1531,7 +1542,11 @@ function writeTokensToFiles(fileTokens, email) {
                 writeFileAtomic(target, content, FILE_MODE);
                 written.push(target);
             } catch (error) {
-                failed.push(`${target}: ${error.message}`);
+                if (category === 't3Token') {
+                    warnings.push(`T3 token was not updated at ${target}: ${error.message}`);
+                } else {
+                    failed.push(`${target}: ${error.message}`);
+                }
             }
         }
     }
@@ -1539,7 +1554,7 @@ function writeTokensToFiles(fileTokens, email) {
     if (failed.length > 0) {
         throw new Error(`Could not update OAuth token files. ${failed.join(' | ')}`);
     }
-    return { written, removed, failed };
+    return { written, removed, failed, warnings };
 }
 
 function normalizeDbTokensByPath(raw) {
@@ -1657,6 +1672,7 @@ function verifyRestore(entry, options = {}) {
 
     const missingFiles = [];
     for (const category of FILE_CATEGORIES) {
+        if (category === 't3Token') continue;
         if (!entry.file_tokens || !entry.file_tokens[category]) continue;
         for (const tokenPath of getTokenFilePaths()[category]) {
             if (!fs.existsSync(tokenPath)) missingFiles.push({ path: tokenPath, category });
@@ -2304,7 +2320,12 @@ function restoreProfile(profile) {
             mustConverge: keyringPolicy.mustConverge
         }));
         let t3Restart = { found: 0, restarted: [], failed: [], skipped: 'disabled' };
-        if (!['0', 'false', 'no', 'off'].includes(String(process.env.AGY_SWITCH_RESTART_T3 ?? '1').trim().toLowerCase())) {
+        const t3Sync = !['0', 'false', 'no', 'off'].includes(
+            String(process.env.AGY_SWITCH_T3 ?? '1').trim().toLowerCase()
+        );
+        if (t3Sync && !['0', 'false', 'no', 'off'].includes(
+            String(process.env.AGY_SWITCH_RESTART_T3 ?? '1').trim().toLowerCase()
+        )) {
             t3Restart = restartT3Provider();
         }
         const refreshedProfile = refreshProfileMetadata(entry, verification);
@@ -4040,6 +4061,7 @@ module.exports = {
     readCurrentDbTokensByPath,
     readCurrentFileTokens,
     readDbStores,
+    readFileStores,
     patchTokenEmail,
     patchDbIdentity,
     writeFileAtomic,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.9)
+Antigravity Account Switcher - CLI Core Engine (v1.8.10)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -27,7 +27,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-VERSION = "1.8.9"
+VERSION = "1.8.10"
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
 FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds", "t3Token")
 FILE_KEY_ALIASES = {
@@ -561,6 +561,11 @@ def _read_file_stores():
     stores = []
     paths = get_token_file_paths()
     for category in FILE_CATEGORIES:
+        # T3's copy is a mirror, not an independent identity store. Keeping it
+        # out of identity/conflict checks lets a stale T3 token warn without
+        # blocking the Antigravity IDE/Desktop/CLI switch.
+        if category == "t3Token":
+            continue
         for token_path in paths[category]:
             store = _read_token_store(category, token_path)
             if store:
@@ -1105,6 +1110,8 @@ def diff_against_switch_state(state):
     target_canonical = canonical_email(target_email)
 
     for file in snapshot["files"]:
+        if file.get("category") == "t3Token":
+            continue
         previous = expected.get(file["path"])
         if not previous or not previous.get("exists"):
             if file["exists"] and file["email"] and canonical_email(file["email"]) != target_canonical:
@@ -1381,12 +1388,18 @@ def write_file_tokens(file_tokens, email):
     written = []
     removed = []
     failed = []
+    t3_enabled = os.environ.get("AGY_SWITCH_T3", "1").strip().lower() not in ("0", "false", "no", "off")
 
     for category in FILE_CATEGORIES:
+        if category == "t3Token" and not t3_enabled:
+            continue
         token = normalized[category]
         targets = paths[category]
 
         if not token:
+            # Never delete T3's copy as a side effect of a switch; T3 owns it.
+            if category == "t3Token":
+                continue
             for target in targets:
                 try:
                     if os.path.exists(target):
@@ -1402,7 +1415,10 @@ def write_file_tokens(file_tokens, email):
                 _atomic_write(target, content, FILE_MODE)
                 written.append(target)
             except Exception as error:
-                failed.append(f"{target}: {error}")
+                if category == "t3Token":
+                    warn(f"T3 token was not updated at {target}: {error}")
+                else:
+                    failed.append(f"{target}: {error}")
 
     if failed:
         raise RuntimeError("Could not update OAuth token files. " + " | ".join(failed))
@@ -1513,6 +1529,8 @@ def verify_restore(entry, options=None):
     missing_files = []
     paths = get_token_file_paths()
     for category in FILE_CATEGORIES:
+        if category == "t3Token":
+            continue
         if not entry.get("file_tokens") or not entry["file_tokens"].get(category):
             continue
         for token_path in paths[category]:
@@ -2014,8 +2032,9 @@ def restore_profile(profile):
                 "keyringPolicy": keyring_policy["policy"],
                 "mustConverge": keyring_policy.get("mustConverge"),
             }))
+            t3_sync = os.environ.get("AGY_SWITCH_T3", "1").strip().lower() not in ("0", "false", "no", "off")
             t3_restart = {"found": 0, "restarted": [], "failed": [], "skipped": "disabled"}
-            if os.environ.get("AGY_SWITCH_RESTART_T3", "1").strip().lower() not in ("0", "false", "no", "off"):
+            if t3_sync and os.environ.get("AGY_SWITCH_RESTART_T3", "1").strip().lower() not in ("0", "false", "no", "off"):
                 t3_restart = restart_t3_acp()
                 if t3_restart.get("restarted"):
                     warn(
