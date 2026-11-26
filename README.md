@@ -7,13 +7,20 @@
 > **Visual Account Switcher & Profile Manager for Google Antigravity (IDE, Desktop 2.0, and CLI)**
 
 [![GitHub license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.8.8-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-1.8.9-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux-lightgrey.svg)]()
 [![CI](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml)
 
 An embedded extension and CLI utility that allows developers to seamlessly save, manage, and toggle between multiple Google accounts on the same computer without continuous browser re-authentication or session conflicts.
 
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
+
+### What's new in 1.8.9
+
+- **T3 Code follows the switch.** The switcher now updates T3's private Antigravity token copy (`~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token`) and restarts its ACP provider, so a switch in Antigravity also applies to T3.
+- **No re-save needed.** Profiles saved before 1.8.9 fall back to the `cliToken` copy automatically.
+- **Opt-out.** Set `AGY_SWITCH_RESTART_T3=0` to update the file without restarting T3's provider.
+- Previous 1.8.8: keyring reconciliation, advisory Doctor, orphan-hub cleanup.
 
 ### What's new in 1.8.8
 
@@ -293,7 +300,7 @@ Then reload Antigravity IDE (`Ctrl + Shift + P` → `Developer: Reload Window`).
 
 1. In Antigravity IDE, open the Command Palette (`Ctrl + Shift + P`).
 2. Type and select **`Extensions: Install from VSIX...`**.
-3. Select `antigravity-account-switcher-1.8.8.vsix` located in the repository folder.
+3. Select `antigravity-account-switcher-1.8.9.vsix` located in the repository folder.
 4. Reload the window when prompted.
 
 To rebuild the VSIX from source:

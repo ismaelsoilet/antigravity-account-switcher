@@ -56,6 +56,7 @@ if (DatabaseSync) {
 function resetState() {
     fs.rmSync(path.join(home, '.gemini'), { recursive: true, force: true });
     fs.rmSync(path.join(secondHome, '.gemini'), { recursive: true, force: true });
+    fs.rmSync(path.join(home, '.t3'), { recursive: true, force: true });
     fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
     fs.mkdirSync(path.join(secondHome, '.gemini'), { recursive: true });
     process.env.AGY_SWITCH_HOME = home;
@@ -1555,6 +1556,26 @@ test('getPermissionWarnings flags group-readable token files', async () => {
     assert.ok(tokenManager.getPermissionWarnings().some(warning => warning.path === tokenPath('cliToken')));
     fs.chmodSync(tokenPath('cliToken'), 0o600);
     assert.ok(!tokenManager.getPermissionWarnings().some(warning => warning.path === tokenPath('cliToken')));
+});
+
+test('t3Token is discovered and cloned from cliToken', async () => {
+    resetState();
+    const t3Dir = path.join(home, '.t3', 'userdata', 'providers', 'antigravity', 'provider-hash', 'antigravity-acp');
+    fs.mkdirSync(t3Dir, { recursive: true });
+    const t3Path = path.join(t3Dir, 'antigravity-oauth-token');
+    assert.ok(tokenManager.getTokenFilePaths().t3Token.includes(t3Path));
+
+    const normalized = tokenManager.normalizeFileTokens({ cliToken: makeToken('t3@example.com') });
+    assert.ok(normalized.t3Token);
+    assert.strictEqual(normalized.t3Token.id_token_email, 't3@example.com');
+    assert.ok(!('writer_id' in normalized.t3Token));
+
+    const result = tokenManager.writeTokensToFiles({ cliToken: makeToken('t3@example.com') }, 't3@example.com');
+    assert.ok(result.written.includes(t3Path));
+    const written = JSON.parse(fs.readFileSync(t3Path, 'utf-8'));
+    assert.strictEqual(written.id_token_email, 't3@example.com');
+    assert.ok(!('writer_id' in written));
+    fs.rmSync(path.join(home, '.t3'), { recursive: true, force: true });
 });
 
 async function runTests() {

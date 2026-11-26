@@ -22,14 +22,16 @@ const DB_AUTH_KEYS = [
 ];
 
 const DB_SESSION_KEYS = DB_AUTH_KEYS.filter(key => key !== 'google.google-antigravity');
-const FILE_CATEGORIES = ['standaloneToken', 'cliToken', 'oauthCreds'];
+const FILE_CATEGORIES = ['standaloneToken', 'cliToken', 'oauthCreds', 't3Token'];
 const FILE_KEY_ALIASES = {
     cliToken: 'cliToken',
     cli_token: 'cliToken',
     standaloneToken: 'standaloneToken',
     standalone_token: 'standaloneToken',
     oauthCreds: 'oauthCreds',
-    oauth_creds: 'oauthCreds'
+    oauth_creds: 'oauthCreds',
+    t3Token: 't3Token',
+    t3_token: 't3Token'
 };
 const EMAIL_REGEX = /^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$/;
 const FILE_MODE = 0o600;
@@ -204,16 +206,27 @@ function getGeminiDirs() {
 }
 
 function getTokenFilePaths() {
-    const paths = { cliToken: [], standaloneToken: [], oauthCreds: [] };
+    const paths = { cliToken: [], standaloneToken: [], oauthCreds: [], t3Token: [] };
     for (const geminiDir of getGeminiDirs()) {
         paths.cliToken.push(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'));
         paths.standaloneToken.push(path.join(geminiDir, 'jetski-standalone-oauth-token'));
         paths.oauthCreds.push(path.join(geminiDir, 'oauth_creds.json'));
     }
+    for (const home of getAllCandidateHomeDirs()) {
+        const base = path.join(home, '.t3', 'userdata', 'providers', 'antigravity');
+        for (const entry of readdirSafe(base)) {
+            if (!entry.isDirectory()) continue;
+            const acpDir = path.join(base, entry.name, 'antigravity-acp');
+            if (fs.existsSync(acpDir)) {
+                paths.t3Token.push(path.join(acpDir, 'antigravity-oauth-token'));
+            }
+        }
+    }
     return {
         cliToken: [...new Set(paths.cliToken)],
         standaloneToken: [...new Set(paths.standaloneToken)],
-        oauthCreds: [...new Set(paths.oauthCreds)]
+        oauthCreds: [...new Set(paths.oauthCreds)],
+        t3Token: [...new Set(paths.t3Token)]
     };
 }
 
@@ -944,7 +957,7 @@ function detectActiveEmail() {
 }
 
 function normalizeFileTokens(raw) {
-    const output = { cliToken: null, standaloneToken: null, oauthCreds: null };
+    const output = { cliToken: null, standaloneToken: null, oauthCreds: null, t3Token: null };
     if (!raw || typeof raw !== 'object') return output;
 
     for (const [key, value] of Object.entries(raw)) {
@@ -962,6 +975,12 @@ function normalizeFileTokens(raw) {
     }
     if (!output.cliToken && output.standaloneToken) {
         output.cliToken = clone(output.standaloneToken);
+    }
+    if (!output.t3Token && output.cliToken) {
+        output.t3Token = clone(output.cliToken);
+    }
+    if (output.t3Token) {
+        delete output.t3Token.writer_id;
     }
     return output;
 }
@@ -1285,7 +1304,7 @@ function readCurrentDbTokens() {
 
 function readCurrentFileTokens(activeEmail) {
     const paths = getTokenFilePaths();
-    const result = { cliToken: null, standaloneToken: null, oauthCreds: null };
+    const result = { cliToken: null, standaloneToken: null, oauthCreds: null, t3Token: null };
     const wantedEmail = activeEmail ? normalizeEmail(activeEmail) : '';
 
     for (const category of FILE_CATEGORIES) {
@@ -1310,11 +1329,17 @@ function readCurrentFileTokens(activeEmail) {
     if (!result.cliToken && result.standaloneToken) {
         result.cliToken = clone(result.standaloneToken);
     }
+    if (!result.t3Token && result.cliToken) {
+        result.t3Token = clone(result.cliToken);
+    }
+    if (result.t3Token) {
+        delete result.t3Token.writer_id;
+    }
     return result;
 }
 
 function patchTokenEmail(fileTokens, email) {
-    for (const category of ['cliToken', 'standaloneToken']) {
+    for (const category of ['cliToken', 'standaloneToken', 't3Token']) {
         const token = fileTokens[category];
         if (token && typeof token === 'object') token.id_token_email = email;
     }
@@ -2278,6 +2303,10 @@ function restoreProfile(profile) {
             keyringPolicy: keyringPolicy.policy,
             mustConverge: keyringPolicy.mustConverge
         }));
+        let t3Restart = { found: 0, restarted: [], failed: [], skipped: 'disabled' };
+        if (!['0', 'false', 'no', 'off'].includes(String(process.env.AGY_SWITCH_RESTART_T3 ?? '1').trim().toLowerCase())) {
+            t3Restart = restartT3Provider();
+        }
         const refreshedProfile = refreshProfileMetadata(entry, verification);
         const completeness = assessProfileCompleteness(
             { ...entry, keyring },
@@ -2295,6 +2324,7 @@ function restoreProfile(profile) {
             verification,
             completeness,
             complete: Boolean(entry.complete) || completeness.complete,
+            t3: t3Restart,
             profile: refreshedProfile
         };
     } catch (error) {
@@ -2418,6 +2448,9 @@ function classifySurfaceCommand(command) {
             return { kind: 'ide-wsl', label: 'Antigravity IDE (WSL server)' };
         }
         return null;
+    }
+    if (/(^|[\\/])antigravity\s+acp\b/i.test(text) && /\.t3[\\/]/.test(text)) {
+        return { kind: 't3-acp', label: 'T3 Antigravity provider (ACP)' };
     }
     if (/(^|[\\/])agy(?:\.exe)?\s+--hub/i.test(text)) {
         return { kind: 'agent-hub', label: 'Antigravity agent hub' };
@@ -2592,6 +2625,30 @@ function getRunningSurfaces(options = {}) {
     }
     surfaceCache = { at: Date.now(), value: surfaces };
     return clone(surfaces);
+}
+
+function restartT3Provider() {
+    if (process.platform !== 'linux') {
+        return { found: 0, restarted: [], failed: [], skipped: 'unsupported-platform' };
+    }
+    let surfaces = [];
+    try {
+        surfaces = getRunningSurfaces({ refresh: true })
+            .filter(surface => surface.kind === 't3-acp');
+    } catch (error) {
+        return { found: 0, restarted: [], failed: [String((error && error.message) || error)] };
+    }
+    const pids = [...new Set(surfaces.map(surface => Number(surface.pid)).filter(Boolean))];
+    if (pids.length === 0) return { found: 0, restarted: [], failed: [] };
+    const failed = [];
+    for (const pid of pids) {
+        try {
+            process.kill(pid, 'SIGTERM');
+        } catch (error) {
+            failed.push(`${pid}: ${error.message}`);
+        }
+    }
+    return { found: pids.length, restarted: pids, failed };
 }
 
 function evaluateSurfaces(surfaces, appliedAt) {

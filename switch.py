@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.8)
+Antigravity Account Switcher - CLI Core Engine (v1.8.9)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -26,9 +27,9 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-VERSION = "1.8.8"
+VERSION = "1.8.9"
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
-FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds")
+FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds", "t3Token")
 FILE_KEY_ALIASES = {
     "cliToken": "cliToken",
     "cli_token": "cliToken",
@@ -36,6 +37,8 @@ FILE_KEY_ALIASES = {
     "standalone_token": "standaloneToken",
     "oauthCreds": "oauthCreds",
     "oauth_creds": "oauthCreds",
+    "t3Token": "t3Token",
+    "t3_token": "t3Token",
 }
 DB_AUTH_KEYS = [
     "antigravityUnifiedStateSync.oauthToken",
@@ -208,12 +211,34 @@ def get_gemini_dirs():
     return _dedupe(os.path.join(home, ".gemini") for home in get_candidate_homes())
 
 
+def get_t3_token_paths():
+    """Token copies owned by T3 Code's Antigravity ACP provider.
+
+    T3 keeps its own file under
+    ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token
+    and does not read the global ~/.gemini token, so it must be switched too.
+    """
+    paths = []
+    for home in get_candidate_homes():
+        base = os.path.join(home, ".t3", "userdata", "providers", "antigravity")
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for name in entries:
+            acp_dir = os.path.join(base, name, "antigravity-acp")
+            if os.path.isdir(acp_dir):
+                paths.append(os.path.join(acp_dir, "antigravity-oauth-token"))
+    return _dedupe(paths)
+
+
 def get_token_file_paths():
     gemini_dirs = get_gemini_dirs()
     return {
         "cliToken": _dedupe(os.path.join(d, "antigravity-cli", "antigravity-oauth-token") for d in gemini_dirs),
         "standaloneToken": _dedupe(os.path.join(d, "jetski-standalone-oauth-token") for d in gemini_dirs),
         "oauthCreds": _dedupe(os.path.join(d, "oauth_creds.json") for d in gemini_dirs),
+        "t3Token": get_t3_token_paths(),
     }
 
 
@@ -739,6 +764,11 @@ def normalize_file_tokens(raw):
         output["standaloneToken"] = json.loads(json.dumps(output["cliToken"]))
     if not output["cliToken"] and output["standaloneToken"]:
         output["cliToken"] = json.loads(json.dumps(output["standaloneToken"]))
+    if not output["t3Token"] and output["cliToken"]:
+        output["t3Token"] = json.loads(json.dumps(output["cliToken"]))
+    if output["t3Token"]:
+        # T3's ACP server writes this file without the CLI writer id.
+        output["t3Token"].pop("writer_id", None)
     return output
 
 
@@ -1197,11 +1227,15 @@ def read_current_file_tokens(active_email=None):
         result["standaloneToken"] = json.loads(json.dumps(result["cliToken"]))
     if not result["cliToken"] and result["standaloneToken"]:
         result["cliToken"] = json.loads(json.dumps(result["standaloneToken"]))
+    if not result["t3Token"] and result["cliToken"]:
+        result["t3Token"] = json.loads(json.dumps(result["cliToken"]))
+    if result["t3Token"]:
+        result["t3Token"].pop("writer_id", None)
     return result
 
 
 def _patch_token_email(file_tokens, email):
-    for category in ("cliToken", "standaloneToken"):
+    for category in ("cliToken", "standaloneToken", "t3Token"):
         token = file_tokens.get(category)
         if isinstance(token, dict):
             token["id_token_email"] = email
@@ -1980,6 +2014,14 @@ def restore_profile(profile):
                 "keyringPolicy": keyring_policy["policy"],
                 "mustConverge": keyring_policy.get("mustConverge"),
             }))
+            t3_restart = {"found": 0, "restarted": [], "failed": [], "skipped": "disabled"}
+            if os.environ.get("AGY_SWITCH_RESTART_T3", "1").strip().lower() not in ("0", "false", "no", "off"):
+                t3_restart = restart_t3_acp()
+                if t3_restart.get("restarted"):
+                    warn(
+                        f"T3 Antigravity provider restarted ({len(t3_restart['restarted'])} process(es)); "
+                        "new T3 sessions will use the new account."
+                    )
             refreshed_profile = refresh_profile_metadata(entry, verification)
             completeness = assess_profile_completeness(
                 {**entry, "keyring": keyring},
@@ -1997,6 +2039,7 @@ def restore_profile(profile):
                 "verification": verification,
                 "completeness": completeness,
                 "complete": bool(entry.get("complete")) or completeness["complete"],
+                "t3": t3_restart,
                 "profile": refreshed_profile,
             }
         except Exception as error:
@@ -2219,6 +2262,8 @@ def classify_surface_command(command):
         if re.search(r"server-main\.js", text) and re.search(r"--start-server", text):
             return {"kind": "ide-wsl", "label": "Antigravity IDE (WSL server)"}
         return None
+    if re.search(r"(^|[\\/])antigravity\s+acp\b", text) and ".t3/" in text:
+        return {"kind": "t3-acp", "label": "T3 Antigravity provider (ACP)"}
     if re.search(r"(^|[\\/])agy(?:\.exe)?\s+--hub", text, re.IGNORECASE):
         return {"kind": "agent-hub", "label": "Antigravity agent hub"}
     if re.search(r"(^|[\\/])agy(?:\.exe)?(?:\s|$)", text, re.IGNORECASE) and "--hub" not in text:
@@ -2459,6 +2504,43 @@ def evaluate_surfaces(surfaces, applied_at):
         "orphanHubs": orphan_hubs,
         "duplicates": duplicates,
     }
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def restart_t3_acp(timeout=3.0):
+    """Terminate T3's Antigravity ACP servers so they reload the token file."""
+    if os.name != "posix":
+        return {"found": 0, "restarted": [], "failed": [], "skipped": "unsupported-platform"}
+    try:
+        surfaces = [surface for surface in _list_linux_surfaces() if surface.get("kind") == "t3-acp"]
+    except Exception as error:
+        return {"found": 0, "restarted": [], "failed": [str(error)]}
+    pids = [surface["pid"] for surface in surfaces]
+    if not pids:
+        return {"found": 0, "restarted": [], "failed": []}
+    failed = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as error:
+            failed.append(f"{pid}: {error}")
+    deadline = time.time() + max(float(timeout), 0.0)
+    while time.time() < deadline and any(_pid_alive(pid) for pid in pids):
+        time.sleep(0.1)
+    for pid in pids:
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError as error:
+                failed.append(f"{pid}: {error}")
+    return {"found": len(pids), "restarted": pids, "failed": failed}
 
 
 def get_permission_warnings():
@@ -3991,6 +4073,14 @@ def cmd_load(query):
         f"Switched to '[{label}]' ({email}); verified={str(verified).lower()}; "
         f"keyring={keyring_status}. Reload the Antigravity IDE window to apply it."
     )
+    t3 = result.get("t3") or {}
+    if t3.get("restarted"):
+        print(
+            f"T3 provider restarted ({len(t3['restarted'])} process(es)); "
+            "new T3 sessions will use this account."
+        )
+    elif t3.get("failed"):
+        print(f"T3 provider restart failed: {'; '.join(t3['failed'])}")
     return 0
 
 

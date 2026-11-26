@@ -1303,6 +1303,28 @@ class TestSwitchCLI(unittest.TestCase):
         email, _ = switch.find_profile("ONE@example.com", profiles)
         self.assertEqual(email, "one@example.com")
 
+    def test_t3_token_is_discovered_and_written(self):
+        target = os.path.join(
+            self.home, ".t3", "userdata", "providers", "antigravity",
+            "provider-hash", "antigravity-acp", "antigravity-oauth-token",
+        )
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        self.assertIn(target, switch.get_token_file_paths()["t3Token"])
+
+        result = switch.write_file_tokens({"cliToken": make_token("t3@example.com")}, "t3@example.com")
+        self.assertIn(target, result["written"])
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.assertEqual(data["id_token_email"], "t3@example.com")
+        self.assertNotIn("writer_id", data)
+        self.assertEqual(data["token"]["refresh_token"], "refresh-token")
+
+    def test_t3_token_falls_back_to_cli_token_for_old_profiles(self):
+        normalized = switch.normalize_file_tokens({"cliToken": make_token("old@example.com")})
+        self.assertIsNotNone(normalized["t3Token"])
+        self.assertEqual(normalized["t3Token"]["id_token_email"], "old@example.com")
+        self.assertNotIn("writer_id", normalized["t3Token"])
+
 
 if __name__ == "__main__":
     unittest.main()

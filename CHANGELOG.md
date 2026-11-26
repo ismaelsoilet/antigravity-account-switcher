@@ -4,6 +4,27 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.9 — 2026-11-26
+
+### Added
+
+- **T3 Code Antigravity provider sync.** The switcher now discovers T3's
+  private token copy at
+  `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token`
+  and writes the target account's token there on every switch, including the
+  Windows mirror when present. Profiles saved before 1.8.9 fall back to the
+  `cliToken` copy, so no re-save is required.
+- **Automatic T3 provider restart.** After a verified switch, running
+  `antigravity acp` servers are terminated so the next T3 thread reloads the
+  new token. Set `AGY_SWITCH_RESTART_T3=0` to disable it.
+- **T3 surface detection.** `agy-switch doctor` and the dashboard classify T3
+  ACP servers as a stale surface when they started before the last switch.
+
+### Fixed
+
+- The T3 token is written without the CLI-only `writer_id`, matching the file
+  T3 writes itself.
+
 ## 1.8.8 — 2026-11-25
 
 ### Fixed
