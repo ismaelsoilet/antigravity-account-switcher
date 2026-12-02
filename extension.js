@@ -2,9 +2,10 @@
 
 const vscode = require('vscode');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 const tokenManager = require('./tokenManager');
 const { renderDashboardHtml, renderDashboardLoadingHtml, escapeHtml } = require('./dashboardHtml');
 
@@ -31,6 +32,40 @@ function log(message) {
 function logError(message, error) {
     const detail = error && (error.stack || error.message || String(error));
     log(`${message}${detail ? `: ${detail}` : ''}`);
+}
+
+function runAgySwitch(args, timeoutMs = 60000) {
+    const candidates = [
+        process.env.AGY_SWITCH_BIN,
+        path.join(os.homedir(), '.local', 'bin', 'agy-switch'),
+        'agy-switch'
+    ].filter(Boolean);
+    return new Promise(resolve => {
+        const tryNext = index => {
+            if (index >= candidates.length) {
+                resolve(null);
+                return;
+            }
+            execFile(
+                candidates[index],
+                args,
+                { timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+                (error, stdout, stderr) => {
+                    if (error) {
+                        if (error.code === 'ENOENT') {
+                            tryNext(index + 1);
+                            return;
+                        }
+                        log(`agy-switch ${args.join(' ')} failed: ${error.message}${stderr ? ` | ${stderr.trim()}` : ''}`);
+                        resolve(null);
+                        return;
+                    }
+                    resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+                }
+            );
+        };
+        tryNext(0);
+    });
 }
 
 function safeMarkdown(value) {
@@ -450,7 +485,7 @@ async function showAccountSwitcherMenu() {
 
 async function switchAccount(email, label) {
     const profiles = tokenManager.loadProfiles();
-    const profile = getProfileEntry(profiles, email);
+    let profile = getProfileEntry(profiles, email);
     if (!profile) {
         vscode.window.showErrorMessage(`Account '${email}' was not found in the saved vault.`);
         return;
@@ -465,6 +500,37 @@ async function switchAccount(email, label) {
         );
         return;
     }
+
+    let quotaWarning = '';
+    await vscode.window.withProgress(
+        {
+            location: vscode.ProgressLocation.Notification,
+            title: `Preparando ${profile.email}...`,
+            cancellable: false
+        },
+        async () => {
+            const refreshResult = await runAgySwitch(['refresh', profile.email]);
+            if (refreshResult) {
+                const refreshedProfiles = tokenManager.loadProfiles();
+                profile = refreshedProfiles[profile.email] || profile;
+                log(`Refreshed vault token for ${profile.email} before switching.`);
+            }
+            const quotaResult = await runAgySwitch(['quota', '--all', '--json']);
+            if (quotaResult) {
+                try {
+                    const parsed = JSON.parse(quotaResult.stdout);
+                    const row = (parsed.accounts || []).find(account => (
+                        String(account.email || '').toLowerCase() === profile.email.toLowerCase()
+                    ));
+                    if (row && typeof row.fiveHour === 'number' && row.fiveHour < 10) {
+                        quotaWarning = `WARNING: ${profile.email} has only ${row.fiveHour.toFixed(1)}% of its 5-hour quota left (reset ${row.reset || 'unknown'}). A new task may fail with 429 immediately.`;
+                    }
+                } catch (error) {
+                    log(`Could not parse agy-switch quota output: ${error.message}`);
+                }
+            }
+        }
+    );
 
     const keyringReport = typeof tokenManager.getKeyringReport === 'function'
         ? tokenManager.getKeyringReport({ refresh: false })
@@ -498,13 +564,17 @@ async function switchAccount(email, label) {
         runningT3 = [];
     }
     const staleHubs = runningHubs.filter(surface => surface.stale);
-    const switchRisk = runningHubs.length > 1 || staleHubs.length > 0 || runningT3.length > 0;
+    const hubRisk = runningHubs.length > 1 || staleHubs.length > 0;
+    const switchRisk = Boolean(quotaWarning) || hubRisk || runningT3.length > 0;
 
     const details = [
         'Antigravity IDE will reload to apply this account to the IDE, Antigravity Desktop and the CLI.',
         'Please save all open files before continuing.'
     ];
-    if (switchRisk) {
+    if (quotaWarning) {
+        details.push(quotaWarning);
+    }
+    if (hubRisk) {
         details.push(
             `WARNING: ${runningHubs.length} Antigravity agent hub(s) are running`
             + (staleHubs.length ? ` (${staleHubs.length} started before the last switch)` : '')
@@ -1035,6 +1105,19 @@ async function showDiagnostics() {
     }
 }
 
+async function cleanupOrphanHubs() {
+    const result = await runAgySwitch(['cleanup', '--yes']);
+    if (!result) {
+        vscode.window.showWarningMessage(
+            'agy-switch CLI not found. Run "agy-switch cleanup --yes" in a terminal.'
+        );
+        return;
+    }
+    const text = String(result.stdout || '').trim();
+    vscode.window.showInformationMessage(text || 'Orphan hub cleanup finished.');
+    refreshDashboard();
+}
+
 async function showDoctor() {
     try {
         const report = tokenManager.getDoctorReport({ preferredStore: getPreferredStore() });
@@ -1105,6 +1188,8 @@ class DashboardViewProvider {
                         await showDoctor();
                     } else if (message.command === 'diagnostics') {
                         await showDiagnostics();
+                    } else if (message.command === 'cleanup') {
+                        await cleanupOrphanHubs();
                     } else if (message.command === 'openSettings') {
                         await vscode.commands.executeCommand(
                             'workbench.action.openSettings',

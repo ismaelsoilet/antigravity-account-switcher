@@ -4,6 +4,23 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.12 — 2026-12-02
+
+### Added
+
+- **GUI switch parity.** Before writing a profile, the dashboard runs
+  `agy-switch refresh <account>` and `agy-switch quota --all --json`. If the
+  target's 5-hour bucket is below 10%, the confirmation becomes
+  "Switch anyway & Reload" with an explanation. The normal switch no longer
+  requires a terminal command.
+- **Cleanup hubs button.** The dashboard footer stops orphan `agent-hub`
+  processes without a terminal.
+
+### Changed
+
+- The dashboard switch dialog now includes the target account's quota warning
+  alongside the existing agent-hub and T3-provider warnings.
+
 ## 1.8.11 — 2026-12-02
 
 ### Fixed

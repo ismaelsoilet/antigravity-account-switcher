@@ -363,6 +363,7 @@ function renderDashboardHtml(snapshot, nonce) {
     <div class="footer">
         <button class="ghost" data-action="doctor">Doctor</button>
         <button class="ghost" data-action="diagnostics">Diagnostics</button>
+        <button class="ghost" data-action="cleanup" title="Stop orphan Antigravity agent hubs left behind by old sessions">Cleanup hubs</button>
         <button class="ghost" data-action="save">Save current</button>
         <button class="ghost" data-action="login" title="Adds another account: saves and signs out of the current one first">Add account</button>
     </div>

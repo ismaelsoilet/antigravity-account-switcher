@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.11)
+Antigravity Account Switcher - CLI Core Engine (v1.8.12)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.8.11"
+VERSION = "1.8.12"
 # Public OAuth client used by the Antigravity CLI. These are not user secrets:
 # they identify the installed application to Google's token endpoint. They can
 # be overridden with AGY_OAUTH_CLIENT_ID / AGY_OAUTH_CLIENT_SECRET if Google
