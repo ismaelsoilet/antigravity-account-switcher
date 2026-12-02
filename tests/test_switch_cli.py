@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -84,8 +85,10 @@ class TestSwitchCLI(unittest.TestCase):
 
         self.previous_home = os.environ.get("AGY_SWITCH_HOME")
         self.previous_db = os.environ.get("AGY_SWITCH_DB_PATHS")
+        self.previous_oauth_secret = os.environ.get("AGY_OAUTH_CLIENT_SECRET")
         os.environ["AGY_SWITCH_HOME"] = self.home
         os.environ["AGY_SWITCH_DB_PATHS"] = self.db_path
+        os.environ["AGY_OAUTH_CLIENT_SECRET"] = "test-secret"
 
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
@@ -106,6 +109,10 @@ class TestSwitchCLI(unittest.TestCase):
             os.environ.pop("AGY_SWITCH_DB_PATHS", None)
         else:
             os.environ["AGY_SWITCH_DB_PATHS"] = self.previous_db
+        if self.previous_oauth_secret is None:
+            os.environ.pop("AGY_OAUTH_CLIENT_SECRET", None)
+        else:
+            os.environ["AGY_OAUTH_CLIENT_SECRET"] = self.previous_oauth_secret
         shutil.rmtree(self.root, ignore_errors=True)
 
     def token_path(self, category):
@@ -177,6 +184,84 @@ class TestSwitchCLI(unittest.TestCase):
         session = switch.detect_active_session()
         self.assertTrue(session["is_active"])
         self.assertEqual(session["email"], "refreshable@example.com")
+
+    def test_refresh_oauth_payload_updates_expired_token(self):
+        payload = {
+            "access_token": "old-access",
+            "refresh_token": "refresh",
+            "token_type": "Bearer",
+            "expiry": "2020-01-01T00:00:00Z",
+        }
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "access_token": "new-access",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                }).encode("utf-8")
+
+        with mock.patch.object(switch.urllib.request, "urlopen", return_value=FakeResponse()):
+            updated, changed = switch.refresh_oauth_payload(payload)
+        self.assertTrue(changed)
+        self.assertEqual(updated["access_token"], "new-access")
+        self.assertNotEqual(updated["expiry"], "2020-01-01T00:00:00Z")
+
+    def test_refresh_oauth_payload_skips_valid_token(self):
+        payload = {
+            "access_token": "still-valid",
+            "refresh_token": "refresh",
+            "expiry": "2099-01-01T00:00:00Z",
+        }
+        with mock.patch.object(switch.urllib.request, "urlopen") as urlopen:
+            updated, changed = switch.refresh_oauth_payload(payload)
+        self.assertFalse(changed)
+        self.assertEqual(updated["access_token"], "still-valid")
+        urlopen.assert_not_called()
+
+    def test_refresh_profile_tokens_preserves_other_categories(self):
+        profile = {
+            "email": "a@example.com",
+            "file_tokens": {
+                "standaloneToken": make_token(
+                    "a@example.com", "old-standalone", "refresh-1", "2020-01-01T00:00:00Z"
+                ),
+                "cliToken": make_token(
+                    "a@example.com", "valid-cli", "refresh-2", "2099-01-01T00:00:00Z"
+                ),
+            },
+        }
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "access_token": "new-standalone",
+                    "expires_in": 3600,
+                }).encode("utf-8")
+
+        with mock.patch.object(switch.urllib.request, "urlopen", return_value=FakeResponse()):
+            updated, changed = switch.refresh_profile_tokens(profile)
+        self.assertTrue(changed)
+        self.assertEqual(
+            updated["file_tokens"]["standaloneToken"]["token"]["access_token"],
+            "new-standalone",
+        )
+        self.assertEqual(
+            updated["file_tokens"]["cliToken"]["token"]["access_token"],
+            "valid-cli",
+        )
 
     def test_snapshot_is_canonical_and_private(self):
         self.set_db_rows({

@@ -1,7 +1,7 @@
 # Master Development Plan — Secure, TOS-Safe Account Switcher
 
 Status: active, 2026-10-31
-Current build: `1.8.8` (keyring reconciliation, advisory Doctor, orphan-hub cleanup)
+Current build: `1.8.11` (token refresh, switch/quota guards, T3 awareness)
 Next code milestone: `1.9.0` (vault encryption, Open VSX, hardening)
 
 ## 1. Product principles

@@ -480,10 +480,45 @@ async function switchAccount(email, label) {
         profile.file_tokens.cliToken || profile.file_tokens.standaloneToken || profile.file_tokens.oauthCreds
     ));
 
+    let runningHubs = [];
+    let runningT3 = [];
+    try {
+        const surfaceReport = tokenManager.evaluateSurfaces(
+            tokenManager.getRunningSurfaces({ refresh: true }),
+            (tokenManager.readSwitchState() || {}).appliedAt || ''
+        );
+        runningHubs = (surfaceReport.surfaces || []).filter(
+            surface => surface.kind === 'agent-hub' && !surface.orphan
+        );
+        runningT3 = (surfaceReport.surfaces || []).filter(
+            surface => surface.kind === 't3-acp'
+        );
+    } catch {
+        runningHubs = [];
+        runningT3 = [];
+    }
+    const staleHubs = runningHubs.filter(surface => surface.stale);
+    const switchRisk = runningHubs.length > 1 || staleHubs.length > 0 || runningT3.length > 0;
+
     const details = [
         'Antigravity IDE will reload to apply this account to the IDE, Antigravity Desktop and the CLI.',
         'Please save all open files before continuing.'
     ];
+    if (switchRisk) {
+        details.push(
+            `WARNING: ${runningHubs.length} Antigravity agent hub(s) are running`
+            + (staleHubs.length ? ` (${staleHubs.length} started before the last switch)` : '')
+            + '. If tasks are active, the new account will reprocess their full conversation context '
+            + 'and can burn quota in minutes. Stop the tasks first.'
+        );
+    }
+    if (runningT3.length > 0) {
+        details.push(
+            `WARNING: ${runningT3.length} T3 Antigravity provider(s) are running. `
+            + 'The switch restarts them and can interrupt an active T3 thread. '
+            + 'Stop T3 Antigravity threads before switching.'
+        );
+    }
     if (keyringForeign) {
         details.push(
             `The Windows keyring currently belongs to ${keyringEmail}; it will be reconciled to ${profile.email} `
@@ -499,13 +534,14 @@ async function switchAccount(email, label) {
     if (!hasDbTokens) details.push('This profile has no explicit database tokens; the IDE database will be left unchanged unless the profile supplies a merged identity.');
     if (!hasFileTokens) details.push('This profile has no OAuth token files; local token files will be cleared and you may need to sign in again.');
 
+    const confirmLabel = switchRisk ? 'Switch anyway & Reload' : 'Switch & Reload';
     const confirmation = await vscode.window.showWarningMessage(
         `Switch to account "[${label}] ${profile.email}"?`,
         { modal: true, detail: details.join('\n\n') },
-        'Switch & Reload',
+        confirmLabel,
         'Cancel'
     );
-    if (confirmation !== 'Switch & Reload') return;
+    if (confirmation !== confirmLabel) return;
     if (switchInProgress) {
         vscode.window.showInformationMessage('Another account switch is already in progress.');
         return;
@@ -1365,7 +1401,15 @@ async function evaluateStoreChanges(reason) {
         }
 
         if (diff.refreshes.length > 0) {
-            log(`Same-account token refresh detected (${reason}); no action taken.`);
+            const refreshedProfile = typeof tokenManager.refreshSavedProfileToken === 'function'
+                ? tokenManager.refreshSavedProfileToken()
+                : null;
+            if (refreshedProfile) {
+                log(`Same-account token refresh detected (${reason}); saved the fresh token to the vault for ${refreshedProfile.email}.`);
+                refreshDashboard();
+            } else {
+                log(`Same-account token refresh detected (${reason}); no action taken.`);
+            }
         }
 
         const info = await getActiveAccountInfo();

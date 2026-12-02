@@ -7,13 +7,21 @@
 > **Visual Account Switcher & Profile Manager for Google Antigravity (IDE, Desktop 2.0, and CLI)**
 
 [![GitHub license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.8.10-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-1.8.11-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux-lightgrey.svg)]()
 [![CI](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml)
 
 An embedded extension and CLI utility that allows developers to seamlessly save, manage, and toggle between multiple Google accounts on the same computer without continuous browser re-authentication or session conflicts.
 
-See [CHANGELOG.md](CHANGELOG.md) for the release history.
+See [CHANGELOG.md](CHANGELOG.md) for the release history. Updating another machine from 1.8.10 or older? Follow [docs/UPDATE-1.8.11.md](docs/UPDATE-1.8.11.md).
+
+### What's new in 1.8.11
+
+- **Expired tokens are refreshed before a switch.** Profiles saved weeks earlier carried access tokens that had already expired. Writing them forced every surface (IDE, Desktop, CLI, agent hubs) to refresh at the same time, producing a refresh storm and repeated auth-state changes. `restore_profile` and `snapshot_active_account` now renew expired tokens with the stored refresh token before writing. Network failures are warnings, not hard errors.
+- **The dashboard captures client refreshes.** When the token watcher sees a same-account refresh, it saves the fresh token to the matching profile instead of ignoring it. The next switch starts from a valid token.
+- **Switch and quota guards.** `agy-switch load` and the dashboard switch dialog warn when multiple/stale agent hubs or T3 Antigravity providers are running. Switching while tasks are active can force the new account to reprocess the full conversation context. The CLI requires `--force`; the dashboard requires "Switch anyway & Reload". The CLI also refuses to switch to an account below 10% of its 5-hour quota unless `--force` is passed.
+- **New commands:** `agy-switch refresh [account]`, `agy-switch cleanup [--yes]`, and `agy-switch quota --all`.
+- Previous 1.8.10: T3 can no longer block a switch; the installer keeps the running extension.
 
 ### What's new in 1.8.10
 
@@ -123,7 +131,7 @@ Google Antigravity utilizes **Unified State Sync (USS)** (`antigravityUnifiedSta
 
 The switcher is designed for **one account at a time** across all surfaces. With the IDE, Desktop 2.0 and the CLI open at the same time, each process keeps its own copy of the OAuth token and may refresh it independently (the CLI refreshes roughly every hour). The switcher cannot force three running processes to keep three different accounts; any tool that writes the shared token files will win the last write.
 
-What v1.8.8 does instead:
+What the current release does instead:
 
 * runs a cross-process lock (`~/.gemini/.antigravity-switch.lock`) so two switches cannot interleave;
 * records the expected identity and hashes in `~/.gemini/antigravity_switch_state.json`;
@@ -133,7 +141,7 @@ What v1.8.8 does instead:
 
 The status bar prefers the surface selected by `antigravityAccountSwitcher.preferredStore` (`standaloneToken` by default, or `cliToken`), and always prefers the account most recently applied by the switcher while that store still exists. It never chooses a winner by modification time.
 
-### Identity rules (v1.8.8)
+### Identity rules
 
 * Gmail aliases are canonicalized for comparisons: `user+tag@gmail.com` and `u.ser@gmail.com` collapse to the same canonical address. The original email is still used when writing tokens.
 * Each profile stores an `account_id` and a refresh-token fingerprint per token category. Profiles that share a canonical email or a fingerprint are **merged into one** (with `aliases`) instead of creating a second entry.
@@ -145,7 +153,7 @@ The status bar prefers the surface selected by `antigravityAccountSwitcher.prefe
 
 When token files or databases still belong to a different account, saving is blocked with an explicit conflict message. A foreign Windows keyring alone no longer blocks a WSL save; it is reported and reconciled on the next switch. To complete a login instead, use **Add Google Account** or `agy-switch adopt`; for an already-saved profile, use **Reapply target profile** in the menu.
 
-To use three different accounts simultaneously, each surface must run with an isolated profile/data directory. That is not implemented in v1.8.8; see [docs/MASTER-PLAN.md](docs/MASTER-PLAN.md) for why full isolation is not the next core feature.
+To use three different accounts simultaneously, each surface must run with an isolated profile/data directory. That is not implemented in the current release; see [docs/MASTER-PLAN.md](docs/MASTER-PLAN.md) for why full isolation is not the next core feature.
 
 ### Reliability Doctor
 
@@ -178,6 +186,12 @@ buckets). It is **read-only**: no rotation, failover, pooling or proxy. Recent
 `429` / `RESOURCE_EXHAUSTED` messages in local logs are informational warnings.
 If the CLI is unavailable, the view falls back to a local quota cache/log; if
 neither exists, it shows **Open Settings > View Usage**.
+
+`agy-switch quota --all` queries every saved account without switching and
+prints the Gemini weekly/5-hour buckets plus the Claude/GPT group. Use it before
+a long task to avoid switching into an account whose 5-hour bucket is already
+exhausted. `agy-switch load` also checks the target's 5-hour bucket and refuses
+to switch below 10% unless `--force` is passed.
 
 ### Conversation & Chat Sync
 * Conversation history is stored in local SQLite databases (`conversation_summaries.db`).
@@ -271,6 +285,20 @@ agy-switch quota
 agy-switch quota --json
 agy-switch quota --local
 
+# Quota for every saved account without switching
+agy-switch quota --all
+
+# Refresh expired access tokens in the vault without switching
+agy-switch refresh
+agy-switch refresh onmultimidiaservice
+
+# Stop orphan agent hubs left behind by old sessions
+agy-switch cleanup
+agy-switch cleanup --yes
+
+# Switch even when agent hubs are running (use after stopping tasks)
+agy-switch load onmultimidiaservice --force
+
 # Print the CLI version
 agy-switch --version
 ```
@@ -307,7 +335,7 @@ Then reload Antigravity IDE (`Ctrl + Shift + P` → `Developer: Reload Window`).
 
 1. In Antigravity IDE, open the Command Palette (`Ctrl + Shift + P`).
 2. Type and select **`Extensions: Install from VSIX...`**.
-3. Select `antigravity-account-switcher-1.8.10.vsix` located in the repository folder.
+3. Select `antigravity-account-switcher-1.8.11.vsix` located in the repository folder.
 4. Reload the window when prompted.
 
 To rebuild the VSIX from source:

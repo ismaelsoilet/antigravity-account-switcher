@@ -35,7 +35,7 @@ const FILE_KEY_ALIASES = {
 };
 const EMAIL_REGEX = /^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$/;
 const FILE_MODE = 0o600;
-const VERSION = '1.8.8';
+const VERSION = '1.8.11';
 const SWITCH_STATE_FILE = 'antigravity_switch_state.json';
 const SWITCH_LOCK_FILE = '.antigravity-switch.lock';
 const SWITCH_LOCK_STALE_MS = 15000;
@@ -2219,6 +2219,91 @@ function refreshProfileMetadata(entry, verification) {
     return refreshed;
 }
 
+function refreshSavedProfileToken() {
+    const session = detectActiveSession();
+    if (!session || !session.email) return null;
+    if ((session.conflicts || []).some(conflict => (
+        conflict.type === 'multiple-emails' || conflict.type === 'database-identity-mismatch'
+    ))) {
+        return null;
+    }
+    const email = session.email;
+    const profiles = loadProfiles();
+    const existing = profiles[email] || findProfileByIdentity(profiles, { email });
+    if (!existing) return null;
+
+    const stores = readFileStores()
+        .filter(store => store.email && canonicalEmail(store.email) === canonicalEmail(email))
+        .filter(store => store.hasToken && !store.identityConflict);
+    if (!stores.length) return null;
+
+    const byCategory = new Map();
+    for (const store of stores) {
+        const current = byCategory.get(store.category);
+        if (!current || (store.mtimeMs || 0) > (current.mtimeMs || 0)) {
+            byCategory.set(store.category, store);
+        }
+    }
+
+    try {
+        const freshFileTokens = { ...(existing.file_tokens || {}) };
+        const fingerprints = { ...(existing.fingerprints || {}) };
+        let changed = false;
+        let accountId = existing.account_id || '';
+
+        for (const [category, store] of byCategory) {
+            let parsed;
+            try {
+                parsed = JSON.parse(fs.readFileSync(store.path, 'utf-8'));
+            } catch {
+                continue;
+            }
+            // Only capture a live token that is itself valid. If the live
+            // surface is still expired, the Python `agy-switch refresh`
+            // command (or the client) will renew it first.
+            if (isAccessTokenExpired(parsed)) continue;
+
+            const stored = freshFileTokens[category];
+            if (stored && !isAccessTokenExpired(stored)) {
+                const storedPayload = getTokenPayload(stored) || {};
+                const livePayload = getTokenPayload(parsed) || {};
+                const storedExpiry = parseExpiry(
+                    storedPayload.expiry ?? storedPayload.expires_at ?? storedPayload.expiresAt
+                );
+                const liveExpiry = parseExpiry(
+                    livePayload.expiry ?? livePayload.expires_at ?? livePayload.expiresAt
+                );
+                if (storedExpiry && liveExpiry && liveExpiry.getTime() <= storedExpiry.getTime()) {
+                    continue;
+                }
+            }
+
+            freshFileTokens[category] = parsed;
+            const fingerprint = tokenFingerprint(parsed);
+            if (fingerprint) {
+                fingerprints[category] = fingerprint;
+                if (!accountId) accountId = fingerprint;
+            }
+            changed = true;
+        }
+
+        if (!changed) return null;
+        patchTokenEmail(freshFileTokens, email);
+        const refreshed = {
+            ...existing,
+            saved_at: new Date().toISOString(),
+            file_tokens: normalizeFileTokens(freshFileTokens),
+            fingerprints,
+            account_id: accountId || canonicalEmail(email)
+        };
+        profiles[existing.email] = refreshed;
+        saveProfiles(profiles);
+        return refreshed;
+    } catch {
+        return null;
+    }
+}
+
 function restoreProfile(profile) {
     const entry = normalizeProfileEntry(profile, profile && profile.email);
     if (!entry) {
@@ -4114,6 +4199,7 @@ module.exports = {
     snapshotActiveAccount,
     buildLoginProfile,
     switchToLoginSession,
+    refreshSavedProfileToken,
     restoreProfile,
     clearAllSessionTokens,
     getDiagnostics

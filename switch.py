@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.10)
+Antigravity Account Switcher - CLI Core Engine (v1.8.11)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -25,9 +25,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
-VERSION = "1.8.10"
+VERSION = "1.8.11"
+# Public OAuth client used by the Antigravity CLI. These are not user secrets:
+# they identify the installed application to Google's token endpoint. They can
+# be overridden with AGY_OAUTH_CLIENT_ID / AGY_OAUTH_CLIENT_SECRET if Google
+# rotates the client.
+ANTIGRAVITY_OAUTH_CLIENT_ID = os.environ.get(
+    "AGY_OAUTH_CLIENT_ID",
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+)
+ANTIGRAVITY_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+TOKEN_REFRESH_SKEW_SECONDS = 90
+_OAUTH_CLIENT_SECRET_CACHE = None
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
 FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds", "t3Token")
 FILE_KEY_ALIASES = {
@@ -407,6 +421,147 @@ def _has_usable_tokens(content):
     if not _non_empty(payload.get("access_token")):
         return False
     return not _is_access_token_expired(content)
+
+
+def _replace_token_payload(content, updated):
+    if isinstance(content, dict) and isinstance(content.get("token"), dict):
+        result = dict(content)
+        result["token"] = updated
+        return result
+    return updated
+
+
+def discover_oauth_client_secret():
+    """Find the Antigravity OAuth client secret without committing it.
+
+    Priority: AGY_OAUTH_CLIENT_SECRET, then the installed `agy` binary. The
+    binary embeds the public installed-app client used by the Antigravity CLI.
+    If neither is available the caller keeps the old token and the client
+    refreshes it itself.
+    """
+    global _OAUTH_CLIENT_SECRET_CACHE
+    if _OAUTH_CLIENT_SECRET_CACHE is not None:
+        return _OAUTH_CLIENT_SECRET_CACHE
+    secret = os.environ.get("AGY_OAUTH_CLIENT_SECRET", "").strip()
+    if secret:
+        _OAUTH_CLIENT_SECRET_CACHE = secret
+        return secret
+    candidates = [
+        os.path.join(os.path.expanduser("~"), ".gemini", "bin", "agy"),
+        shutil.which("agy") or "",
+    ]
+    for candidate in candidates:
+        if not candidate or not os.path.exists(candidate):
+            continue
+        try:
+            with open(candidate, "rb") as handle:
+                data = handle.read()
+            matches = re.findall(rb"GOCSPX-[A-Za-z0-9_-]{20,}", data)
+            if matches:
+                _OAUTH_CLIENT_SECRET_CACHE = matches[0].decode("ascii")
+                return _OAUTH_CLIENT_SECRET_CACHE
+        except OSError:
+            continue
+    _OAUTH_CLIENT_SECRET_CACHE = ""
+    return ""
+
+
+def refresh_oauth_payload(payload, force=False):
+    """Return (payload, changed). Refreshes an expired access token using its
+    refresh token. Network failures are warnings, never hard errors: the
+    switch still works and the client can refresh the token itself."""
+    if not isinstance(payload, dict):
+        return payload, False
+    refresh_token = payload.get("refresh_token")
+    if not _non_empty(refresh_token):
+        return payload, False
+    expiry = _parse_expiry(
+        payload.get("expiry") or payload.get("expires_at") or payload.get("expiresAt")
+    )
+    now = datetime.now(timezone.utc)
+    if not force:
+        if expiry is None:
+            return payload, False
+        if (expiry - now).total_seconds() > TOKEN_REFRESH_SKEW_SECONDS:
+            return payload, False
+    client_secret = discover_oauth_client_secret()
+    if not client_secret:
+        warn(
+            "Could not discover the Antigravity OAuth client secret; "
+            "the client will refresh the token itself."
+        )
+        return payload, False
+    data = urllib.parse.urlencode({
+        "client_id": ANTIGRAVITY_OAUTH_CLIENT_ID,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        ANTIGRAVITY_OAUTH_TOKEN_URL,
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        warn(
+            "Could not refresh an expired OAuth access token; the client will try on its own: "
+            f"{error}"
+        )
+        return payload, False
+    access_token = result.get("access_token")
+    if not _non_empty(access_token):
+        warn("The OAuth refresh response did not contain an access token; keeping the old token.")
+        return payload, False
+    updated = dict(payload)
+    updated["access_token"] = access_token
+    if _non_empty(result.get("token_type")):
+        updated["token_type"] = result["token_type"]
+    expires_in = result.get("expires_in")
+    if isinstance(expires_in, (int, float)) and expires_in > 0:
+        updated["expires_in"] = int(expires_in)
+        updated["expiry"] = (now + timedelta(seconds=int(expires_in))).isoformat()
+    if _non_empty(result.get("refresh_token")):
+        updated["refresh_token"] = result["refresh_token"]
+    if _non_empty(result.get("id_token")):
+        updated["id_token"] = result["id_token"]
+    return updated, True
+
+
+def refresh_file_tokens_map(file_tokens, email=""):
+    normalized = normalize_file_tokens(file_tokens)
+    changed = False
+    for category in FILE_CATEGORIES:
+        content = normalized.get(category)
+        if not content:
+            continue
+        payload = _token_payload(content)
+        if not payload:
+            continue
+        updated, did_refresh = refresh_oauth_payload(payload)
+        if not did_refresh:
+            continue
+        normalized[category] = _replace_token_payload(content, updated)
+        changed = True
+    if changed and email:
+        _patch_token_email(normalized, email)
+    return normalized, changed
+
+
+def refresh_profile_tokens(entry):
+    if not isinstance(entry, dict):
+        return entry, False
+    file_tokens, changed = refresh_file_tokens_map(
+        entry.get("file_tokens") or {},
+        entry.get("email") or "",
+    )
+    if not changed:
+        return entry, False
+    refreshed = dict(entry)
+    refreshed["file_tokens"] = file_tokens
+    return refreshed, True
 
 
 def _extract_email(content):
@@ -1762,6 +1917,12 @@ def snapshot_active_account(custom_label=None, manual_email=None):
         if not any(file_tokens.values()):
             raise RuntimeError("No OAuth token files were found for the active session.")
         _patch_token_email(file_tokens, email)
+        file_tokens, tokens_refreshed = refresh_file_tokens_map(file_tokens, email)
+        if tokens_refreshed:
+            warn(
+                f"Refreshed expired OAuth access token(s) for {email} before saving. "
+                "The vault now carries a valid access token."
+            )
         keyring_provider = get_keyring_provider()
         current_keyring = (
             get_keyring_credential({"refresh": True})
@@ -1947,6 +2108,12 @@ def restore_profile(profile):
     entry = normalize_profile_entry(profile, profile.get("email") if isinstance(profile, dict) else None)
     if not entry:
         raise RuntimeError("Invalid or incomplete profile.")
+    entry, tokens_refreshed = refresh_profile_tokens(entry)
+    if tokens_refreshed:
+        warn(
+            f"Refreshed expired OAuth access token(s) for {entry['email']} before switching. "
+            "This avoids a refresh storm across the IDE, Desktop and CLI."
+        )
 
     keyring_provider = get_keyring_provider()
     current_keyring = (
@@ -3772,6 +3939,26 @@ def get_doctor_report(surfaces=None, preferred_store=None, keyring=None, quota=N
                            + ". Sign in to each account and run agy-switch save before switching.",
             })
 
+    vault_profiles = load_profiles()
+    expired_tokens = []
+    for email, profile in vault_profiles.items():
+        file_tokens = normalize_file_tokens(profile.get("file_tokens") or {})
+        for category in ("standaloneToken", "cliToken", "oauthCreds"):
+            payload = _token_payload(file_tokens.get(category))
+            if not payload:
+                continue
+            if payload.get("refresh_token") and _is_access_token_expired(payload):
+                expired_tokens.append(f"{email}:{category}")
+    if expired_tokens:
+        warnings.append({
+            "code": "expired-access-token",
+            "severity": "warning",
+            "blocking": False,
+            "message": "Expired access token(s) in the vault: "
+                       + ", ".join(expired_tokens)
+                       + ". Run 'agy-switch refresh' to renew them before switching.",
+        })
+
     if quota and quota.get("rateLimited"):
         warnings.append({
             "code": "quota-rate-limit",
@@ -4061,7 +4248,43 @@ def cmd_adopt(query, label=None):
     return 0
 
 
-def cmd_load(query):
+def switch_risk_warnings():
+    state = read_switch_state()
+    applied_at = state.get("appliedAt", "") if isinstance(state, dict) else ""
+    try:
+        report = evaluate_surfaces(get_running_surfaces(), applied_at)
+    except Exception:
+        return []
+    hubs = [
+        surface for surface in report.get("surfaces", [])
+        if surface.get("kind") == "agent-hub"
+    ]
+    active = [surface for surface in hubs if not surface.get("orphan")]
+    orphans = report.get("orphanHubs") or []
+    stale = [
+        surface for surface in hubs
+        if surface.get("stale") and not surface.get("orphan")
+    ]
+    warnings = []
+    if len(active) > 1:
+        warnings.append(f"{len(active)} agent hubs are running; close the extras first.")
+    if orphans:
+        warnings.append(f"{len(orphans)} orphan agent hub(s) are still listening.")
+    if stale:
+        warnings.append(f"{len(stale)} agent hub(s) started before the last switch.")
+    t3 = [
+        surface for surface in report.get("surfaces", [])
+        if surface.get("kind") == "t3-acp"
+    ]
+    if t3:
+        warnings.append(
+            f"{len(t3)} T3 Antigravity provider(s) are running; switching restarts them "
+            "and can interrupt an active T3 thread."
+        )
+    return warnings
+
+
+def cmd_load(query, force=False):
     profiles = load_profiles()
     try:
         email, profile = find_profile(query, profiles)
@@ -4078,6 +4301,36 @@ def cmd_load(query):
             "Sign in live and run 'agy-switch save' again before switching."
         )
         return 1
+
+    risks = switch_risk_warnings()
+    if risks:
+        print("Warning: " + " ".join(risks))
+        print(
+            "Switching while tasks are active can make the new account reprocess the full "
+            "conversation context and burn quota in minutes."
+        )
+        if not force:
+            print("Stop the tasks and close the hubs, or pass --force to switch anyway.")
+            return 1
+
+    try:
+        target_quota, quota_changed, quota_entry = _quota_row_from_profile(email, profile)
+        if quota_changed:
+            profile = quota_entry
+            profiles[email] = quota_entry
+            save_profiles(profiles)
+        five_hour = target_quota.get("fiveHour")
+        if five_hour is not None and five_hour < 10:
+            reset = target_quota.get("reset") or "unknown"
+            print(
+                f"Warning: {email} has only {five_hour:.1f}% of its 5-hour quota left "
+                f"(reset {reset})."
+            )
+            print("A new task may fail with 429 immediately. Use --force to switch anyway.")
+            if not force:
+                return 1
+    except Exception:
+        pass
 
     try:
         result = restore_profile(profile)
@@ -4101,6 +4354,69 @@ def cmd_load(query):
     elif t3.get("failed"):
         print(f"T3 provider restart failed: {'; '.join(t3['failed'])}")
     return 0
+
+
+def cmd_refresh(query=None):
+    profiles = load_profiles()
+    if query:
+        try:
+            email, profile = find_profile(query, profiles)
+        except ValueError as error:
+            print(f"Error: {error}")
+            return 1
+        if not profile:
+            print(f"Error: Account matching '{query}' not found. Saved: {list(profiles.keys())}")
+            return 1
+        targets = [(email, profile)]
+    else:
+        targets = list(profiles.items())
+
+    changed_count = 0
+    failed_count = 0
+    for email, profile in targets:
+        entry, changed = refresh_profile_tokens(profile)
+        if changed:
+            profiles[email] = entry
+            changed_count += 1
+            print(f"Refreshed OAuth access token(s) for {email}.")
+        else:
+            print(f"{email}: access token is still valid or has no refresh token.")
+        if last_warnings():
+            failed_count += 1
+    if changed_count:
+        save_profiles(profiles)
+    return 0 if not failed_count else 1
+
+
+def cmd_cleanup(yes=False):
+    report = get_doctor_report()
+    orphans = report.get("orphanHubs") or []
+    if not orphans:
+        print("No orphan agent hubs found.")
+        return 0
+    detail = ", ".join(
+        f"PID {surface.get('pid')} ({surface.get('label') or surface.get('kind')})"
+        for surface in orphans
+    )
+    if not yes:
+        print(f"{len(orphans)} orphan agent hub(s) found: {detail}")
+        print("Run 'agy-switch cleanup --yes' to stop them.")
+        return 0
+    stopped = []
+    failed = []
+    for surface in orphans:
+        pid = surface.get("pid")
+        if not pid:
+            continue
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            stopped.append(str(pid))
+        except OSError as error:
+            failed.append(f"{pid}: {error}")
+    print(f"Stopped {len(stopped)} orphan agent hub(s): {', '.join(stopped) or 'none'}.")
+    if failed:
+        print("Failed: " + " | ".join(failed))
+    return 0 if not failed else 1
 
 
 def cmd_list(as_json=False):
@@ -4219,7 +4535,135 @@ def cmd_clear():
     return 0
 
 
-def cmd_quota(as_json=False, live=True):
+def _profile_project_id(profile):
+    raw = (profile.get("db_tokens") or {}).get("google.google-antigravity", "")
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        storage = data.get("antigravity-storage", {}) if isinstance(data, dict) else {}
+        order = storage.get("projectsOrder", [])
+        if isinstance(order, str):
+            order = json.loads(order)
+        if isinstance(order, list) and order:
+            return order[0]
+    except Exception:
+        pass
+    return "7d301c87-0080-4fe0-9277-aa9a9ec51b08"
+
+
+def _quota_request(endpoint, token, project):
+    request = urllib.request.Request(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:" + endpoint,
+        data=json.dumps({"project": project}).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "User-Agent": "antigravity/2.37.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _percent(value):
+    try:
+        return round(float(value) * 100, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _quota_row_from_profile(email, profile):
+    entry, changed = refresh_profile_tokens(profile)
+    if changed:
+        profile = entry
+    row = {
+        "email": email,
+        "label": profile.get("label") or email.split("@")[0],
+        "weekly": None,
+        "fiveHour": None,
+        "reset": "",
+        "thirdWeekly": None,
+        "thirdFiveHour": None,
+        "error": "",
+    }
+    file_tokens = normalize_file_tokens(profile.get("file_tokens") or {})
+    token = ""
+    for category in ("standaloneToken", "cliToken", "oauthCreds"):
+        payload = _token_payload(file_tokens.get(category))
+        if payload and _non_empty(payload.get("access_token")):
+            token = payload["access_token"]
+            break
+    if not token:
+        row["error"] = "no access token"
+        return row, changed, entry
+    project = _profile_project_id(profile)
+    try:
+        summary = _quota_request("retrieveUserQuotaSummary", token, project)
+        for group in summary.get("groups", []):
+            name = (group.get("displayName") or "").lower()
+            buckets = {bucket.get("window"): bucket for bucket in group.get("buckets", [])}
+            if "gemini" in name:
+                if "weekly" in buckets:
+                    row["weekly"] = _percent(buckets["weekly"].get("remainingFraction"))
+                if "5h" in buckets:
+                    row["fiveHour"] = _percent(buckets["5h"].get("remainingFraction"))
+                    row["reset"] = buckets["5h"].get("resetTime", "")
+            elif "claude" in name or "gpt" in name:
+                if "weekly" in buckets:
+                    row["thirdWeekly"] = _percent(buckets["weekly"].get("remainingFraction"))
+                if "5h" in buckets:
+                    row["thirdFiveHour"] = _percent(buckets["5h"].get("remainingFraction"))
+    except Exception as error:
+        row["error"] = str(error)
+    if row["fiveHour"] is None:
+        try:
+            quota = _quota_request("retrieveUserQuota", token, project)
+            for bucket in quota.get("buckets", []):
+                if str(bucket.get("modelId", "")).startswith("gemini"):
+                    row["fiveHour"] = _percent(bucket.get("remainingFraction"))
+                    row["reset"] = bucket.get("resetTime", "")
+                    break
+        except Exception:
+            pass
+    return row, changed, entry
+
+
+def get_all_quota_reports():
+    profiles = load_profiles()
+    changed_profiles = False
+    reports = []
+    for email, profile in profiles.items():
+        row, changed, entry = _quota_row_from_profile(email, profile)
+        if changed:
+            profiles[email] = entry
+            changed_profiles = True
+        reports.append(row)
+    if changed_profiles:
+        try:
+            save_profiles(profiles)
+        except Exception as error:
+            warn(f"Could not save refreshed access tokens: {error}")
+    return reports
+
+
+def cmd_quota(as_json=False, live=True, all_accounts=False):
+    if all_accounts:
+        reports = get_all_quota_reports()
+        if as_json:
+            print(json.dumps({"accounts": reports}, indent=2))
+        else:
+            print(f"{'Account':34s} {'Weekly':>8s} {'5h':>8s}  Reset 5h")
+            for row in reports:
+                weekly = f"{row['weekly']:.1f}%" if row["weekly"] is not None else "n/a"
+                five = f"{row['fiveHour']:.1f}%" if row["fiveHour"] is not None else "n/a"
+                reset = row["reset"][11:16] if len(row["reset"]) >= 16 else (row["reset"] or "-")
+                error = f"  [{row['error']}]" if row["error"] else ""
+                print(f"{row['label'][:34]:34s} {weekly:>8s} {five:>8s}  {reset}{error}")
+                if row["thirdWeekly"] is not None or row["thirdFiveHour"] is not None:
+                    third_weekly = f"{row['thirdWeekly']:.1f}%" if row["thirdWeekly"] is not None else "n/a"
+                    third_five = f"{row['thirdFiveHour']:.1f}%" if row["thirdFiveHour"] is not None else "n/a"
+                    print(f"  {'Claude/GPT':32s} {third_weekly:>8s} {third_five:>8s}")
+        return 0
+
     report = get_quota_report({"live": live}, refresh=True)
     if as_json:
         print(json.dumps(report, indent=2))
@@ -4272,6 +4716,32 @@ def main():
 
     load_parser = subparsers.add_parser("load", help="Switch to an account by email or label")
     load_parser.add_argument("query", help="Email or label to switch to")
+    load_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Switch even when agent hubs are still running",
+    )
+
+    refresh_parser = subparsers.add_parser(
+        "refresh",
+        help="Refresh expired OAuth access tokens stored in the vault",
+    )
+    refresh_parser.add_argument(
+        "query",
+        nargs="?",
+        default=None,
+        help="Email or label (default: all saved accounts)",
+    )
+
+    cleanup_parser = subparsers.add_parser(
+        "cleanup",
+        help="Stop orphan Antigravity agent hubs left behind by old sessions",
+    )
+    cleanup_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Actually stop the orphan hubs",
+    )
 
     adopt_parser = subparsers.add_parser("adopt", help="Apply the newest token for an account to every store")
     adopt_parser.add_argument("query", help="Email or saved label of the account to adopt")
@@ -4298,6 +4768,11 @@ def main():
     quota_parser = subparsers.add_parser("quota", help="Show quota from the official /usage and local 429 signals")
     quota_parser.add_argument("--json", action="store_true", help="Output JSON")
     quota_parser.add_argument("--local", action="store_true", help="Skip the official /usage call and use only local cache/logs")
+    quota_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Query every saved account without switching",
+    )
 
     doctor_parser = subparsers.add_parser("doctor", help="Diagnose conflicts, stale surfaces and permissions")
     doctor_parser.add_argument("--json", action="store_true", help="Output JSON")
@@ -4307,7 +4782,11 @@ def main():
     if args.command == "save":
         sys.exit(cmd_save(args.label, args.email))
     if args.command == "load":
-        sys.exit(cmd_load(args.query))
+        sys.exit(cmd_load(args.query, force=args.force))
+    if args.command == "refresh":
+        sys.exit(cmd_refresh(args.query))
+    if args.command == "cleanup":
+        sys.exit(cmd_cleanup(args.yes))
     if args.command == "adopt":
         sys.exit(cmd_adopt(args.query, args.label))
     if args.command == "list":
@@ -4325,7 +4804,7 @@ def main():
     if args.command == "diagnostics":
         sys.exit(cmd_diagnostics(as_json=args.json))
     if args.command == "quota":
-        sys.exit(cmd_quota(as_json=args.json, live=not args.local))
+        sys.exit(cmd_quota(as_json=args.json, live=not args.local, all_accounts=args.all))
     if args.command == "doctor":
         sys.exit(cmd_doctor(as_json=args.json))
 

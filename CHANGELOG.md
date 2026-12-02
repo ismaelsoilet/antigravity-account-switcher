@@ -4,6 +4,37 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.11 — 2026-12-02
+
+### Fixed
+
+- **Expired access tokens are refreshed before a switch.** Profiles saved weeks
+  earlier carried access tokens that expired long ago. Writing them forced every
+  surface (IDE, Desktop, CLI, agent hubs) to refresh the token at the same time,
+  producing a refresh storm and repeated auth-state changes. `restore_profile`
+  and `snapshot_active_account` now renew expired tokens with the stored refresh
+  token before writing. Network failures are warnings, not hard errors.
+- **The extension captures client refreshes into the vault.** When the token
+  watcher sees a same-account refresh, it now saves the fresh token to the
+  matching profile instead of logging "no action taken". The next switch starts
+  from a valid token.
+- **Switch guard.** `agy-switch load` and the dashboard switch dialog now warn
+  when multiple/stale agent hubs are running. Switching while tasks are active
+  can force the new account to reprocess the full conversation context. The CLI
+  requires `--force`; the dashboard requires "Switch anyway & Reload".
+- **Quota guard.** `agy-switch load` checks the target account's 5-hour quota
+  and refuses to switch when it is below 10% unless `--force` is passed. This
+  prevents switching into an account that will immediately return 429.
+
+### Added
+
+- `agy-switch refresh [account]` renews expired access tokens in the vault
+  without switching.
+- `agy-switch cleanup [--yes]` stops orphan agent hubs left behind by old
+  sessions.
+- `agy-switch quota --all` shows the weekly/5-hour quota of every saved account
+  without switching, including the Claude/GPT group.
+
 ## 1.8.10 — 2026-11-26
 
 ### Fixed
