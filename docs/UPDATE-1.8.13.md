@@ -1,4 +1,4 @@
-# Updating another machine to v1.8.12
+# Updating another machine to v1.8.13
 
 This release fixes the quota-burning failure mode caused by stale access tokens
 in the vault and by switching accounts while long tasks are running.
@@ -8,7 +8,7 @@ in the vault and by switching accounts while long tasks are running.
 ```bash
 cd ~/antigravity-account-switcher
 git pull --ff-only
-git log -1 --oneline   # should be the v1.8.12 release commit
+git log -1 --oneline   # should be the v1.8.13 release commit
 ```
 
 ## 2. Install the extension and CLI
@@ -21,7 +21,7 @@ The installer copies the extension into every Antigravity surface it finds
 (Windows IDE, Antigravity Desktop, WSL server) and installs `agy-switch` in
 `~/.local/bin`.
 
-If you prefer a VSIX, use `antigravity-account-switcher-1.8.12.vsix`:
+If you prefer a VSIX, use `antigravity-account-switcher-1.8.13.vsix`:
 
 1. Antigravity IDE → Command Palette → `Extensions: Install from VSIX...`
 2. Select the VSIX.
@@ -32,8 +32,8 @@ If you prefer a VSIX, use `antigravity-account-switcher-1.8.12.vsix`:
 - WSL: Command Palette → `Developer: Reload Window`.
 - Windows UI: close and reopen Antigravity IDE (a reload alone may not replace
   the extension host on the Windows side).
-- Check that the extension page shows **Version 1.8.12** and the dashboard
-  header shows **v1.8.12** (not v1.8.8).
+- Check that the extension page shows **Version 1.8.13** and the dashboard
+  header shows **v1.8.13** (not v1.8.8).
 
 ## 4. Refresh the vault and verify
 

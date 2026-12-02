@@ -7,13 +7,19 @@
 > **Visual Account Switcher & Profile Manager for Google Antigravity (IDE, Desktop 2.0, and CLI)**
 
 [![GitHub license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.8.12-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-1.8.13-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux-lightgrey.svg)]()
 [![CI](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/ismaelsoilet/antigravity-account-switcher/actions/workflows/ci.yml)
 
 An embedded extension and CLI utility that allows developers to seamlessly save, manage, and toggle between multiple Google accounts on the same computer without continuous browser re-authentication or session conflicts.
 
-See [CHANGELOG.md](CHANGELOG.md) for the release history. Updating another machine from 1.8.10 or older? Follow [docs/UPDATE-1.8.12.md](docs/UPDATE-1.8.12.md).
+See [CHANGELOG.md](CHANGELOG.md) for the release history. Updating another machine from 1.8.10 or older? Follow [docs/UPDATE-1.8.13.md](docs/UPDATE-1.8.13.md), or paste [docs/PROMPT-OTHER-ENV.md](docs/PROMPT-OTHER-ENV.md) into that machine's agent.
+
+### What's new in 1.8.13
+
+- **Cross-category token repair.** If one token category (for example the CLI token) still has a valid access token, it now repairs the expired siblings in the same profile instead of forcing a new login. This fixes the common "standalone expired, CLI valid" state after a long session.
+- **Clear login-required state.** `agy-switch refresh` and `agy-switch quota --all` now report `login required (refresh token expired)` instead of a raw 401 when Google rejects the refresh token. The profile is kept; only a fresh sign-in is needed.
+- Previous 1.8.12: dashboard switch refresh/quota parity, cleanup button.
 
 ### What's new in 1.8.12
 
@@ -342,7 +348,7 @@ Then reload Antigravity IDE (`Ctrl + Shift + P` → `Developer: Reload Window`).
 
 1. In Antigravity IDE, open the Command Palette (`Ctrl + Shift + P`).
 2. Type and select **`Extensions: Install from VSIX...`**.
-3. Select `antigravity-account-switcher-1.8.12.vsix` located in the repository folder.
+3. Select `antigravity-account-switcher-1.8.13.vsix` located in the repository folder.
 4. Reload the window when prompted.
 
 To rebuild the VSIX from source:

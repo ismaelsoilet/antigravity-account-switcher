@@ -304,6 +304,28 @@ class TestSwitchCLI(unittest.TestCase):
             "valid-cli",
         )
 
+    def test_refresh_profile_tokens_repairs_expired_sibling_from_valid_token(self):
+        profile = {
+            "email": "a@example.com",
+            "file_tokens": {
+                "standaloneToken": make_token(
+                    "a@example.com", "expired", "bad-refresh", "2020-01-01T00:00:00Z"
+                ),
+                "cliToken": make_token(
+                    "a@example.com", "valid", "good-refresh", "2099-01-01T00:00:00Z"
+                ),
+            },
+        }
+        with mock.patch.object(
+            switch, "refresh_oauth_payload",
+            side_effect=lambda payload, force=False: (payload, False),
+        ):
+            updated, changed = switch.refresh_profile_tokens(profile)
+        self.assertTrue(changed)
+        standalone = updated["file_tokens"]["standaloneToken"]["token"]
+        self.assertEqual(standalone["access_token"], "valid")
+        self.assertEqual(standalone["refresh_token"], "good-refresh")
+
     def test_snapshot_is_canonical_and_private(self):
         self.set_db_rows({
             "antigravityAuthStatus": json.dumps({"email": "work@company.com", "apiKey": "key"}),

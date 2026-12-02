@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Account Switcher - CLI Core Engine (v1.8.12)
+Antigravity Account Switcher - CLI Core Engine (v1.8.13)
 
 Manages the authentication state shared by Antigravity IDE, Antigravity Desktop
 and the Antigravity CLI:
@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.8.12"
+VERSION = "1.8.13"
 # Public OAuth client used by the Antigravity CLI. These are not user secrets:
 # they identify the installed application to Google's token endpoint. They can
 # be overridden with AGY_OAUTH_CLIENT_ID / AGY_OAUTH_CLIENT_SECRET if Google
@@ -581,8 +581,36 @@ def refresh_profile_tokens(entry):
         entry.get("file_tokens") or {},
         entry.get("email") or "",
     )
+
+    # A profile stores the same account in several token categories. If one
+    # category still has a valid access token, use it to repair the expired
+    # siblings instead of forcing a new login.
+    valid_source = None
+    for category in ("cliToken", "standaloneToken", "oauthCreds"):
+        content = file_tokens.get(category)
+        payload = _token_payload(content)
+        if payload and _non_empty(payload.get("access_token")) and not _is_access_token_expired(payload):
+            valid_source = (category, content, payload)
+            break
+    if valid_source:
+        source_category, _source_content, source_payload = valid_source
+        for category in ("standaloneToken", "cliToken", "oauthCreds"):
+            if category == source_category:
+                continue
+            content = file_tokens.get(category)
+            payload = _token_payload(content)
+            if not payload:
+                continue
+            if _is_access_token_expired(payload):
+                file_tokens[category] = _replace_token_payload(
+                    content, json.loads(json.dumps(source_payload))
+                )
+                changed = True
+
     if not changed:
         return entry, False
+    if entry.get("email"):
+        _patch_token_email(file_tokens, entry["email"])
     refreshed = dict(entry)
     refreshed["file_tokens"] = file_tokens
     return refreshed, True
@@ -4404,7 +4432,23 @@ def cmd_refresh(query=None):
             changed_count += 1
             print(f"Refreshed OAuth access token(s) for {email}.")
         else:
-            print(f"{email}: access token is still valid or has no refresh token.")
+            file_tokens = normalize_file_tokens(entry.get("file_tokens") or {})
+            payloads = [
+                _token_payload(file_tokens.get(category))
+                for category in ("standaloneToken", "cliToken", "oauthCreds")
+            ]
+            expired = any(
+                payload and payload.get("access_token") and _is_access_token_expired(payload)
+                for payload in payloads
+            )
+            if expired:
+                print(
+                    f"{email}: access token expired and the refresh token was rejected; "
+                    "sign in again to renew this profile."
+                )
+                failed_count += 1
+            else:
+                print(f"{email}: access token is still valid or has no refresh token.")
         if last_warnings():
             failed_count += 1
     if changed_count:
@@ -4611,13 +4655,19 @@ def _quota_row_from_profile(email, profile):
     }
     file_tokens = normalize_file_tokens(profile.get("file_tokens") or {})
     token = ""
+    token_is_valid = False
     for category in ("standaloneToken", "cliToken", "oauthCreds"):
         payload = _token_payload(file_tokens.get(category))
         if payload and _non_empty(payload.get("access_token")):
             token = payload["access_token"]
-            break
+            if not _is_access_token_expired(payload):
+                token_is_valid = True
+                break
     if not token:
         row["error"] = "no access token"
+        return row, changed, entry
+    if not token_is_valid:
+        row["error"] = "login required (refresh token expired)"
         return row, changed, entry
     project = _profile_project_id(profile)
     try:

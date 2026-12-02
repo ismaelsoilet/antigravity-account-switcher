@@ -4,6 +4,20 @@ All notable changes to Antigravity Account Switcher are documented here.
 The project follows a pragmatic semantic versioning scheme: patch releases harden
 switching and identity handling, minor releases add workflows or storage formats.
 
+## 1.8.13 — 2026-12-02
+
+### Fixed
+
+- **Expired sibling categories are repaired from a valid token.** A profile
+  stores the same account in `standaloneToken`, `cliToken` and `oauthCreds`.
+  If one category still has a valid access token, `refresh_profile_tokens`
+  copies it to the expired siblings instead of forcing a new login. This
+  covers the common "standalone expired, CLI valid" state.
+- **Clear login-required reporting.** When Google rejects the refresh token,
+  `agy-switch refresh` and `agy-switch quota --all` now report
+  `login required (refresh token expired)` instead of a raw 401. The profile
+  stays in the vault; a fresh sign-in is enough.
+
 ## 1.8.12 — 2026-12-02
 
 ### Added
