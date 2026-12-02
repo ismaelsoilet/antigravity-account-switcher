@@ -213,6 +213,47 @@ class TestSwitchCLI(unittest.TestCase):
         self.assertEqual(updated["access_token"], "new-access")
         self.assertNotEqual(updated["expiry"], "2020-01-01T00:00:00Z")
 
+    def test_refresh_oauth_payload_tries_candidate_secrets(self):
+        payload = {
+            "access_token": "old-access",
+            "refresh_token": "refresh",
+            "expiry": "2020-01-01T00:00:00Z",
+        }
+        calls = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "access_token": "new-access",
+                    "expires_in": 3600,
+                }).encode("utf-8")
+
+        def fake_urlopen(request, timeout=20):
+            body = request.data.decode("utf-8")
+            calls.append(body)
+            if "wrong-secret" in body:
+                raise switch.urllib.error.HTTPError(
+                    switch.ANTIGRAVITY_OAUTH_TOKEN_URL, 401, "Unauthorized", {}, None
+                )
+            return FakeResponse()
+
+        with mock.patch.object(
+            switch, "discover_oauth_client_secrets",
+            return_value=["wrong-secret", "right-secret"],
+        ), mock.patch.object(switch.urllib.request, "urlopen", side_effect=fake_urlopen):
+            updated, changed = switch.refresh_oauth_payload(payload)
+        self.assertTrue(changed)
+        self.assertEqual(updated["access_token"], "new-access")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("wrong-secret", calls[0])
+        self.assertIn("right-secret", calls[1])
+
     def test_refresh_oauth_payload_skips_valid_token(self):
         payload = {
             "access_token": "still-valid",

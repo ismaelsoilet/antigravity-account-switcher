@@ -42,6 +42,7 @@ ANTIGRAVITY_OAUTH_CLIENT_ID = os.environ.get(
 ANTIGRAVITY_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 TOKEN_REFRESH_SKEW_SECONDS = 90
 _OAUTH_CLIENT_SECRET_CACHE = None
+_OAUTH_CLIENT_SECRETS_CACHE = None
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
 FILE_CATEGORIES = ("standaloneToken", "cliToken", "oauthCreds", "t3Token")
 FILE_KEY_ALIASES = {
@@ -431,39 +432,44 @@ def _replace_token_payload(content, updated):
     return updated
 
 
-def discover_oauth_client_secret():
-    """Find the Antigravity OAuth client secret without committing it.
+def discover_oauth_client_secrets():
+    """Find candidate Antigravity OAuth client secrets without committing them.
 
     Priority: AGY_OAUTH_CLIENT_SECRET, then the installed `agy` binary. The
-    binary embeds the public installed-app client used by the Antigravity CLI.
-    If neither is available the caller keeps the old token and the client
-    refreshes it itself.
+    binary embeds several public installed-app clients; the caller tries them
+    in order until one accepts the refresh token. If none is available the
+    caller keeps the old token and the client refreshes it itself.
     """
-    global _OAUTH_CLIENT_SECRET_CACHE
-    if _OAUTH_CLIENT_SECRET_CACHE is not None:
-        return _OAUTH_CLIENT_SECRET_CACHE
-    secret = os.environ.get("AGY_OAUTH_CLIENT_SECRET", "").strip()
-    if secret:
-        _OAUTH_CLIENT_SECRET_CACHE = secret
-        return secret
+    global _OAUTH_CLIENT_SECRETS_CACHE
+    if _OAUTH_CLIENT_SECRET_CACHE:
+        return [_OAUTH_CLIENT_SECRET_CACHE]
+    if _OAUTH_CLIENT_SECRETS_CACHE is not None:
+        return list(_OAUTH_CLIENT_SECRETS_CACHE)
+    override = os.environ.get("AGY_OAUTH_CLIENT_SECRET", "").strip()
+    if override:
+        _OAUTH_CLIENT_SECRETS_CACHE = [override]
+        return [override]
     candidates = [
         os.path.join(os.path.expanduser("~"), ".gemini", "bin", "agy"),
         shutil.which("agy") or "",
     ]
+    secrets = []
     for candidate in candidates:
         if not candidate or not os.path.exists(candidate):
             continue
         try:
             with open(candidate, "rb") as handle:
                 data = handle.read()
-            matches = re.findall(rb"GOCSPX-[A-Za-z0-9_-]{20,}", data)
-            if matches:
-                _OAUTH_CLIENT_SECRET_CACHE = matches[0].decode("ascii")
-                return _OAUTH_CLIENT_SECRET_CACHE
+            for match in re.findall(rb"GOCSPX-[A-Za-z0-9_-]{20,}", data):
+                value = match.decode("ascii")
+                if value not in secrets:
+                    secrets.append(value)
         except OSError:
             continue
-    _OAUTH_CLIENT_SECRET_CACHE = ""
-    return ""
+        if secrets:
+            break
+    _OAUTH_CLIENT_SECRETS_CACHE = list(secrets)
+    return list(secrets)
 
 
 def refresh_oauth_payload(payload, force=False):
@@ -484,31 +490,49 @@ def refresh_oauth_payload(payload, force=False):
             return payload, False
         if (expiry - now).total_seconds() > TOKEN_REFRESH_SKEW_SECONDS:
             return payload, False
-    client_secret = discover_oauth_client_secret()
-    if not client_secret:
+    secrets = discover_oauth_client_secrets()
+    if not secrets:
         warn(
             "Could not discover the Antigravity OAuth client secret; "
             "the client will refresh the token itself."
         )
         return payload, False
-    data = urllib.parse.urlencode({
-        "client_id": ANTIGRAVITY_OAUTH_CLIENT_ID,
-        "client_secret": client_secret,
-        "refresh_token": refresh_token,
-        "grant_type": "refresh_token",
-    }).encode("utf-8")
-    request = urllib.request.Request(
-        ANTIGRAVITY_OAUTH_TOKEN_URL,
-        data=data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except Exception as error:
+    result = None
+    for client_secret in secrets:
+        data = urllib.parse.urlencode({
+            "client_id": ANTIGRAVITY_OAUTH_CLIENT_ID,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            ANTIGRAVITY_OAUTH_TOKEN_URL,
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            _OAUTH_CLIENT_SECRET_CACHE = client_secret
+            break
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 401):
+                continue
+            warn(
+                "Could not refresh an expired OAuth access token; the client will try on its own: "
+                f"{error}"
+            )
+            return payload, False
+        except Exception as error:
+            warn(
+                "Could not refresh an expired OAuth access token; the client will try on its own: "
+                f"{error}"
+            )
+            return payload, False
+    if result is None:
         warn(
-            "Could not refresh an expired OAuth access token; the client will try on its own: "
-            f"{error}"
+            "No Antigravity OAuth client secret accepted the refresh token; "
+            "the client will refresh the token itself."
         )
         return payload, False
     access_token = result.get("access_token")
