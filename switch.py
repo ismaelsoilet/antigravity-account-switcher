@@ -462,8 +462,14 @@ def discover_oauth_client_secrets():
                 data = handle.read()
             for match in re.findall(rb"GOCSPX-[A-Za-z0-9_-]{20,}", data):
                 value = match.decode("ascii")
-                if value not in secrets:
-                    secrets.append(value)
+                # Binary string tables concatenate adjacent literals, so the
+                # regex can swallow the next string (e.g. "...ZtsXhttps").
+                # Installed-app secrets are GOCSPX- plus 28 characters; try the
+                # canonical prefix before the raw match.
+                candidates_for_value = (value[:35], value) if len(value) > 35 else (value,)
+                for candidate_value in candidates_for_value:
+                    if candidate_value not in secrets:
+                        secrets.append(candidate_value)
         except OSError:
             continue
         if secrets:
